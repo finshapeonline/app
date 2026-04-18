@@ -186,12 +186,16 @@ export default function LandingPage() {
 
             {isAuthenticated ? (
               <div className="flex items-center gap-2">
-                <div className="glass px-4 py-2 rounded-full flex items-center gap-2">
+                <Link
+                  to={`/profile/${user?.id}`}
+                  data-testid="my-profile-link"
+                  className="glass px-4 py-2 rounded-full flex items-center gap-2 hover:bg-white/10 transition-colors"
+                >
                   <span className="text-white font-medium">{user?.username}</span>
                   {isVerified && (
                     <CheckCircle className="w-4 h-4 text-[#0A84FF]" strokeWidth={2} />
                   )}
-                </div>
+                </Link>
                 {!isVerified && (
                   <Button
                     data-testid="get-verified-btn"

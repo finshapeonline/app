@@ -10,6 +10,9 @@ import SpectateViewPage from "./pages/SpectateViewPage";
 import AdminDashboard from "./pages/AdminDashboard";
 import VerifySuccessPage from "./pages/VerifySuccessPage";
 import VerifyCancelPage from "./pages/VerifyCancelPage";
+import VerifyEmailPage from "./pages/VerifyEmailPage";
+import ProfilePage from "./pages/ProfilePage";
+import EmailVerificationBanner from "./components/EmailVerificationBanner";
 import { Toaster } from "./components/ui/sonner";
 
 function App() {
@@ -17,6 +20,7 @@ function App() {
     <AuthProvider>
       <div className="App">
         <BrowserRouter>
+          <EmailVerificationBanner />
           <Routes>
             <Route path="/" element={<LandingPage />} />
             <Route path="/auth" element={<AuthPage />} />
@@ -27,6 +31,8 @@ function App() {
             <Route path="/admin" element={<AdminDashboard />} />
             <Route path="/verify/success" element={<VerifySuccessPage />} />
             <Route path="/verify/cancel" element={<VerifyCancelPage />} />
+            <Route path="/verify-email" element={<VerifyEmailPage />} />
+            <Route path="/profile/:userId" element={<ProfilePage />} />
           </Routes>
         </BrowserRouter>
         <Toaster position="top-center" />

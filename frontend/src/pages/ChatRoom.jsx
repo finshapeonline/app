@@ -576,21 +576,40 @@ export default function ChatRoom() {
             )}
             {partnerInfo && (
               <div className="absolute bottom-4 left-4 z-20 flex items-center gap-2">
-                <span 
-                  className="px-3 py-1.5 rounded-full text-sm font-medium flex items-center gap-1"
-                  style={{ 
-                    background: partnerInfo.stance === "left" 
-                      ? "rgba(10, 132, 255, 0.2)" 
-                      : "rgba(255, 69, 58, 0.2)",
-                    color: partnerStanceColor,
-                    border: `1px solid ${partnerStanceColor}40`
-                  }}
-                >
-                  {partnerInfo.username || (partnerInfo.stance === "left" ? "Left" : "Right")} - {partnerInfo.country}
-                  {partnerInfo.is_verified && (
-                    <CheckCircle className="w-4 h-4 text-[#0A84FF]" strokeWidth={2} />
-                  )}
-                </span>
+                {partnerInfo.user_id ? (
+                  <Link
+                    to={`/profile/${partnerInfo.user_id}`}
+                    className="px-3 py-1.5 rounded-full text-sm font-medium flex items-center gap-1 hover:opacity-80 transition-opacity"
+                    style={{ 
+                      background: partnerInfo.stance === "left" 
+                        ? "rgba(10, 132, 255, 0.2)" 
+                        : "rgba(255, 69, 58, 0.2)",
+                      color: partnerStanceColor,
+                      border: `1px solid ${partnerStanceColor}40`
+                    }}
+                  >
+                    {partnerInfo.username || (partnerInfo.stance === "left" ? "Left" : "Right")} - {partnerInfo.country}
+                    {partnerInfo.is_verified && (
+                      <CheckCircle className="w-4 h-4 text-[#0A84FF]" strokeWidth={2} />
+                    )}
+                  </Link>
+                ) : (
+                  <span 
+                    className="px-3 py-1.5 rounded-full text-sm font-medium flex items-center gap-1"
+                    style={{ 
+                      background: partnerInfo.stance === "left" 
+                        ? "rgba(10, 132, 255, 0.2)" 
+                        : "rgba(255, 69, 58, 0.2)",
+                      color: partnerStanceColor,
+                      border: `1px solid ${partnerStanceColor}40`
+                    }}
+                  >
+                    {partnerInfo.username || (partnerInfo.stance === "left" ? "Left" : "Right")} - {partnerInfo.country}
+                    {partnerInfo.is_verified && (
+                      <CheckCircle className="w-4 h-4 text-[#0A84FF]" strokeWidth={2} />
+                    )}
+                  </span>
+                )}
               </div>
             )}
           </motion.div>

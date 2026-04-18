@@ -41,7 +41,7 @@ export default function RatingDialog({ open, onClose, ratedUserId, ratedUsername
     } catch (error) {
       const msg = error.response?.data?.detail || "Failed to submit rating";
       toast.error(msg);
-      if (msg === "Already rated this debate") onClose();
+      if (msg === "Already rated this debate" || error.response?.status === 403) onClose();
     } finally {
       setSubmitting(false);
     }

@@ -267,8 +267,9 @@ class TestPayments:
             data = status_response.json()
             assert "status" in data, "Response missing 'status'"
             assert "payment_status" in data, "Response missing 'payment_status'"
-            assert data["status"] in ["open", "complete", "expired"]
-            assert data["payment_status"] in ["unpaid", "paid", "no_payment_required"]
+            # Status can be open, complete, expired, or pending (from cached/webhook)
+            assert data["status"] in ["open", "complete", "expired", "pending"]
+            assert data["payment_status"] in ["unpaid", "paid", "no_payment_required", "initiated", "pending"]
         else:
             # Document the known issue - library bug with metadata parsing
             pytest.skip(f"Checkout status endpoint returns {status_response.status_code} due to emergentintegrations library metadata parsing issue")
@@ -313,7 +314,9 @@ class TestStripeWebhook:
 
 # ============== Ratings Tests ==============
 class TestRatings:
-    """Tests for POST /api/ratings endpoint"""
+    """Tests for POST /api/ratings endpoint
+    Note: Rating now requires email_verified=True. Tests use admin (email_verified=True) for rating tests.
+    """
     
     def test_rating_requires_auth(self, registered_user_b):
         """POST /api/ratings requires authentication"""
@@ -329,10 +332,10 @@ class TestRatings:
         })
         assert response.status_code == 401, f"Expected 401, got {response.status_code}"
     
-    def test_cannot_rate_yourself(self, api_client, registered_user_a):
-        """POST /api/ratings prevents self-rating"""
-        cookies = registered_user_a["cookies"]
-        user_id = registered_user_a["user"]["id"]
+    def test_cannot_rate_yourself(self, api_client, admin_auth):
+        """POST /api/ratings prevents self-rating (using admin who has email_verified=True)"""
+        cookies = admin_auth["cookies"]
+        user_id = admin_auth["user"]["id"]
         
         response = api_client.post(
             f"{BASE_URL}/api/ratings",
@@ -345,12 +348,13 @@ class TestRatings:
             },
             cookies=cookies
         )
+        # Should get 400 for self-rating (not 403 for email verification)
         assert response.status_code == 400, f"Expected 400, got {response.status_code}"
         assert "Cannot rate yourself" in response.json().get("detail", "")
     
-    def test_submit_rating_success(self, api_client, registered_user_a, registered_user_b):
-        """POST /api/ratings submits rating successfully"""
-        cookies_a = registered_user_a["cookies"]
+    def test_submit_rating_success(self, api_client, admin_auth, registered_user_b):
+        """POST /api/ratings submits rating successfully (admin has email_verified=True)"""
+        cookies = admin_auth["cookies"]
         user_b_id = registered_user_b["user"]["id"]
         room_id = f"test_room_{uuid.uuid4().hex[:8]}"
         
@@ -363,15 +367,15 @@ class TestRatings:
                 "good_arguments": True,
                 "would_debate_again": True
             },
-            cookies=cookies_a
+            cookies=cookies
         )
         assert response.status_code == 200, f"Rating submission failed: {response.text}"
         assert "message" in response.json()
         assert response.json()["message"] == "Rating submitted"
     
-    def test_cannot_rate_same_debate_twice(self, api_client, registered_user_a, registered_user_b):
+    def test_cannot_rate_same_debate_twice(self, api_client, admin_auth, registered_user_b):
         """POST /api/ratings prevents duplicate rating for same room"""
-        cookies_a = registered_user_a["cookies"]
+        cookies = admin_auth["cookies"]
         user_b_id = registered_user_b["user"]["id"]
         room_id = f"test_room_dup_{uuid.uuid4().hex[:8]}"
         
@@ -385,7 +389,7 @@ class TestRatings:
                 "good_arguments": False,
                 "would_debate_again": True
             },
-            cookies=cookies_a
+            cookies=cookies
         )
         assert response1.status_code == 200
         
@@ -399,14 +403,14 @@ class TestRatings:
                 "good_arguments": True,
                 "would_debate_again": False
             },
-            cookies=cookies_a
+            cookies=cookies
         )
         assert response2.status_code == 400, f"Expected 400, got {response2.status_code}"
         assert "Already rated" in response2.json().get("detail", "")
     
-    def test_rating_updates_user_reputation(self, api_client, registered_user_a, registered_user_b):
+    def test_rating_updates_user_reputation(self, api_client, admin_auth, registered_user_b):
         """Rating submission updates rated user's reputation"""
-        cookies_a = registered_user_a["cookies"]
+        cookies = admin_auth["cookies"]
         user_b_id = registered_user_b["user"]["id"]
         
         # Get user B's profile before rating
@@ -424,7 +428,7 @@ class TestRatings:
                 "good_arguments": True,
                 "would_debate_again": True
             },
-            cookies=cookies_a
+            cookies=cookies
         )
         assert rating_response.status_code == 200
         

@@ -107,8 +107,12 @@ export default function LeaderboardPage() {
                     initial={{ opacity: 0, y: 10 }}
                     animate={{ opacity: 1, y: 0 }}
                     transition={{ delay: index * 0.05 }}
-                    className={`glass grid grid-cols-12 gap-4 items-center px-6 py-4 rounded-2xl border ${getRankStyle(entry.rank)}`}
                   >
+                    <Link
+                      to={`/profile/${entry.id}`}
+                      data-testid={`leaderboard-row-${entry.id}`}
+                      className={`glass grid grid-cols-12 gap-4 items-center px-6 py-4 rounded-2xl border transition-all hover:bg-white/5 hover:scale-[1.01] ${getRankStyle(entry.rank)}`}
+                    >
                     <div className="col-span-1">
                       <span className={`text-xl font-bold ${entry.rank <= 3 ? "" : "text-zinc-500"}`}>
                         #{entry.rank}
@@ -155,6 +159,7 @@ export default function LeaderboardPage() {
                       <Clock className="w-4 h-4 text-zinc-500" strokeWidth={1.5} />
                       <span className="font-medium text-sm">{formatTime(entry.total_debate_time)}</span>
                     </div>
+                    </Link>
                   </motion.div>
                 ))}
               </div>

@@ -13,6 +13,8 @@ from datetime import datetime, timezone, timedelta
 import bcrypt
 import jwt
 import secrets
+import asyncio
+import resend
 from emergentintegrations.payments.stripe.checkout import (
     StripeCheckout, CheckoutSessionResponse, CheckoutStatusResponse, CheckoutSessionRequest
 )
@@ -46,6 +48,75 @@ def hash_password(password: str) -> str:
 
 def verify_password(plain_password: str, hashed_password: str) -> bool:
     return bcrypt.checkpw(plain_password.encode("utf-8"), hashed_password.encode("utf-8"))
+
+# Email helpers
+FRONTEND_BASE_URL = os.environ.get("FRONTEND_URL", "https://side-speak.preview.emergentagent.com")
+
+def get_resend_api_key() -> Optional[str]:
+    return os.environ.get("RESEND_API_KEY")
+
+def get_sender_email() -> str:
+    return os.environ.get("SENDER_EMAIL", "onboarding@resend.dev")
+
+async def send_verification_email(to_email: str, username: str, token: str, origin_url: Optional[str] = None):
+    """Send a verification email using Resend. Non-blocking."""
+    api_key = get_resend_api_key()
+    if not api_key:
+        logger.warning(f"Resend not configured - verify link would be: /verify-email?token={token}")
+        return False
+    
+    base = (origin_url or FRONTEND_BASE_URL).rstrip('/')
+    verify_link = f"{base}/verify-email?token={token}"
+    
+    html = f"""
+    <!DOCTYPE html>
+    <html>
+      <body style="margin:0;padding:0;background-color:#000;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;">
+        <table width="100%" cellpadding="0" cellspacing="0" style="background-color:#000;padding:40px 20px;">
+          <tr>
+            <td align="center">
+              <table width="560" cellpadding="0" cellspacing="0" style="background-color:#0A0A0A;border:1px solid rgba(255,255,255,0.1);border-radius:24px;padding:40px;">
+                <tr>
+                  <td style="color:#ffffff;">
+                    <h1 style="margin:0 0 8px 0;font-size:28px;font-weight:500;letter-spacing:-0.5px;">SideSpeak</h1>
+                    <p style="margin:0 0 32px 0;color:#A1A1AA;font-size:14px;">Verify your email address</p>
+                    <p style="margin:0 0 16px 0;color:#ffffff;font-size:16px;line-height:1.6;">Hey {username},</p>
+                    <p style="margin:0 0 24px 0;color:#A1A1AA;font-size:15px;line-height:1.6;">Tap the button below to confirm your email. This link is valid for 24 hours.</p>
+                    <table cellpadding="0" cellspacing="0" style="margin:0 0 32px 0;">
+                      <tr>
+                        <td style="background-color:#ffffff;border-radius:9999px;">
+                          <a href="{verify_link}" style="display:inline-block;padding:14px 32px;color:#000000;text-decoration:none;font-weight:500;font-size:15px;">Verify Email</a>
+                        </td>
+                      </tr>
+                    </table>
+                    <p style="margin:0 0 8px 0;color:#71717A;font-size:13px;">Or copy this link:</p>
+                    <p style="margin:0 0 32px 0;color:#0A84FF;font-size:13px;word-break:break-all;">{verify_link}</p>
+                    <p style="margin:0;color:#71717A;font-size:12px;">If you didn't sign up for SideSpeak, you can safely ignore this email.</p>
+                  </td>
+                </tr>
+              </table>
+            </td>
+          </tr>
+        </table>
+      </body>
+    </html>
+    """
+    
+    resend.api_key = api_key
+    params = {
+        "from": get_sender_email(),
+        "to": [to_email],
+        "subject": "Verify your SideSpeak email",
+        "html": html
+    }
+    
+    try:
+        result = await asyncio.to_thread(resend.Emails.send, params)
+        logger.info(f"Verification email sent to {to_email}: {result.get('id')}")
+        return True
+    except Exception as e:
+        logger.error(f"Failed to send verification email to {to_email}: {e}")
+        return False
 
 # JWT helpers
 def create_access_token(user_id: str, email: str) -> str:
@@ -233,10 +304,17 @@ class UserRegister(BaseModel):
     email: EmailStr
     password: str
     username: str
+    origin_url: Optional[str] = None
 
 class UserLogin(BaseModel):
     email: EmailStr
     password: str
+
+class ResendVerificationRequest(BaseModel):
+    origin_url: Optional[str] = None
+
+class VerifyEmailRequest(BaseModel):
+    token: str
 
 class UserResponse(BaseModel):
     model_config = ConfigDict(extra="ignore")
@@ -666,6 +744,7 @@ async def register(user_data: UserRegister, response: Response):
         "username": user_data.username,
         "password_hash": hash_password(user_data.password),
         "is_verified": False,
+        "email_verified": False,
         "role": "user",
         "total_debate_time": 0,
         "total_debates": 0,
@@ -674,6 +753,20 @@ async def register(user_data: UserRegister, response: Response):
     
     result = await db.users.insert_one(user_doc)
     user_id = str(result.inserted_id)
+    
+    # Create email verification token
+    verify_token = secrets.token_urlsafe(32)
+    await db.email_verification_tokens.insert_one({
+        "token": verify_token,
+        "user_id": user_id,
+        "email": email,
+        "created_at": datetime.now(timezone.utc),
+        "expires_at": datetime.now(timezone.utc) + timedelta(hours=24),
+        "used": False
+    })
+    
+    # Send verification email (non-blocking, don't fail registration if email fails)
+    asyncio.create_task(send_verification_email(email, user_data.username, verify_token, user_data.origin_url))
     
     access_token = create_access_token(user_id, email)
     refresh_token = create_refresh_token(user_id)
@@ -686,9 +779,12 @@ async def register(user_data: UserRegister, response: Response):
         "email": email,
         "username": user_data.username,
         "is_verified": False,
+        "email_verified": False,
         "role": "user",
         "total_debate_time": 0,
-        "total_debates": 0
+        "total_debates": 0,
+        "reputation": 0,
+        "badges": []
     }
 
 @fastapi_app.post("/api/auth/login")
@@ -711,12 +807,74 @@ async def login(user_data: UserLogin, response: Response):
         "email": user["email"],
         "username": user["username"],
         "is_verified": user.get("is_verified", False),
+        "email_verified": user.get("email_verified", False),
         "role": user.get("role", "user"),
         "total_debate_time": user.get("total_debate_time", 0),
         "total_debates": user.get("total_debates", 0),
         "reputation": user.get("reputation", 0),
         "badges": user.get("badges", [])
     }
+
+@fastapi_app.post("/api/auth/verify-email")
+async def verify_email(req: VerifyEmailRequest):
+    """Verify email using token sent via email"""
+    token_doc = await db.email_verification_tokens.find_one({"token": req.token})
+    if not token_doc:
+        raise HTTPException(status_code=400, detail="Invalid verification token")
+    
+    if token_doc.get("used"):
+        raise HTTPException(status_code=400, detail="Token already used")
+    
+    expires_at = token_doc.get("expires_at")
+    if expires_at and isinstance(expires_at, datetime):
+        # Convert to UTC aware for comparison
+        if expires_at.tzinfo is None:
+            expires_at = expires_at.replace(tzinfo=timezone.utc)
+        if datetime.now(timezone.utc) > expires_at:
+            raise HTTPException(status_code=400, detail="Token expired")
+    
+    user_id = token_doc.get("user_id")
+    try:
+        await db.users.update_one(
+            {"_id": ObjectId(user_id)},
+            {"$set": {"email_verified": True, "email_verified_at": datetime.now(timezone.utc)}}
+        )
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid user")
+    
+    await db.email_verification_tokens.update_one(
+        {"token": req.token},
+        {"$set": {"used": True, "used_at": datetime.now(timezone.utc)}}
+    )
+    
+    return {"message": "Email verified successfully"}
+
+@fastapi_app.post("/api/auth/resend-verification")
+async def resend_verification(req: ResendVerificationRequest, user: dict = Depends(get_current_user)):
+    """Resend verification email to the current user"""
+    if user.get("email_verified"):
+        raise HTTPException(status_code=400, detail="Email already verified")
+    
+    # Invalidate old unused tokens
+    await db.email_verification_tokens.update_many(
+        {"user_id": user["id"], "used": False},
+        {"$set": {"used": True}}
+    )
+    
+    # Create new token
+    verify_token = secrets.token_urlsafe(32)
+    await db.email_verification_tokens.insert_one({
+        "token": verify_token,
+        "user_id": user["id"],
+        "email": user["email"],
+        "created_at": datetime.now(timezone.utc),
+        "expires_at": datetime.now(timezone.utc) + timedelta(hours=24),
+        "used": False
+    })
+    
+    sent = await send_verification_email(user["email"], user["username"], verify_token, req.origin_url)
+    
+    return {"message": "Verification email sent" if sent else "Verification email queued (check backend logs for link)"}
 
 @fastapi_app.post("/api/auth/logout")
 async def logout(response: Response):
@@ -908,6 +1066,10 @@ async def submit_rating(rating: RatingSubmit, user: dict = Depends(get_current_u
     if rating.rated_user_id == user["id"]:
         raise HTTPException(status_code=400, detail="Cannot rate yourself")
     
+    # Block unverified-email users from rating
+    if not user.get("email_verified"):
+        raise HTTPException(status_code=403, detail="Please verify your email before rating others")
+    
     # Check if already rated for this room
     existing = await db.ratings.find_one({
         "rater_id": user["id"],
@@ -1013,11 +1175,16 @@ async def get_user_profile(user_id: str):
         "id": str(user["_id"]),
         "username": user.get("username"),
         "is_verified": user.get("is_verified", False),
+        "email_verified": user.get("email_verified", False),
         "reputation": user.get("reputation", 0),
         "badges": user.get("badges", []),
         "total_debates": user.get("total_debates", 0),
         "total_debate_time": user.get("total_debate_time", 0),
-        "total_ratings": user.get("total_ratings", 0)
+        "total_ratings": user.get("total_ratings", 0),
+        "respectful_count": user.get("respectful_count", 0),
+        "good_arguments_count": user.get("good_arguments_count", 0),
+        "would_debate_again_count": user.get("would_debate_again_count", 0),
+        "created_at": user.get("created_at").isoformat() if user.get("created_at") else None
     }
 
 @fastapi_app.get("/api/badges")
@@ -1174,24 +1341,33 @@ async def seed_admin():
             "username": "Admin",
             "password_hash": hash_password(admin_password),
             "is_verified": True,
+            "email_verified": True,
             "role": "admin",
             "total_debate_time": 0,
             "total_debates": 0,
             "created_at": datetime.now(timezone.utc)
         })
         logger.info(f"Admin user created: {admin_email}")
-    elif not verify_password(admin_password, existing["password_hash"]):
+    else:
+        # Ensure admin has email_verified = True
         await db.users.update_one(
             {"email": admin_email},
-            {"$set": {"password_hash": hash_password(admin_password)}}
+            {"$set": {"email_verified": True}}
         )
-        logger.info("Admin password updated")
+        if not verify_password(admin_password, existing["password_hash"]):
+            await db.users.update_one(
+                {"email": admin_email},
+                {"$set": {"password_hash": hash_password(admin_password)}}
+            )
+            logger.info("Admin password updated")
 
 @fastapi_app.on_event("startup")
 async def startup():
     logger.info("SideSpeak server starting")
     await db.users.create_index("email", unique=True)
     await db.users.create_index("username", unique=True)
+    await db.email_verification_tokens.create_index("token", unique=True)
+    await db.email_verification_tokens.create_index("expires_at", expireAfterSeconds=86400)
     await seed_admin()
     
     # Write test credentials

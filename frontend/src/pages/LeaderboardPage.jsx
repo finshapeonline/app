@@ -91,74 +91,87 @@ export default function LeaderboardPage() {
               </div>
             ) : (
               <div className="space-y-3">
-                {/* Header */}
-                <div className="grid grid-cols-12 gap-4 px-6 py-3 text-sm text-zinc-500">
-                  <div className="col-span-1">Rank</div>
-                  <div className="col-span-4">User</div>
-                  <div className="col-span-2 text-center">Reputation</div>
-                  <div className="col-span-2 text-center">Badges</div>
-                  <div className="col-span-1 text-right">Debates</div>
-                  <div className="col-span-2 text-right">Time</div>
-                </div>
-
                 {leaderboard.map((entry, index) => (
                   <motion.div
                     key={entry.id}
                     initial={{ opacity: 0, y: 10 }}
                     animate={{ opacity: 1, y: 0 }}
-                    transition={{ delay: index * 0.05 }}
+                    transition={{ delay: Math.min(index * 0.03, 0.3) }}
                   >
                     <Link
                       to={`/profile/${entry.id}`}
                       data-testid={`leaderboard-row-${entry.id}`}
-                      className={`glass grid grid-cols-12 gap-4 items-center px-6 py-4 rounded-2xl border transition-all hover:bg-white/5 hover:scale-[1.01] ${getRankStyle(entry.rank)}`}
+                      className={`glass flex items-center gap-4 px-4 md:px-6 py-4 rounded-2xl border transition-all hover:bg-white/5 hover:scale-[1.01] ${getRankStyle(entry.rank)}`}
                     >
-                    <div className="col-span-1">
-                      <span className={`text-xl font-bold ${entry.rank <= 3 ? "" : "text-zinc-500"}`}>
-                        #{entry.rank}
-                      </span>
-                    </div>
-                    <div className="col-span-4 flex items-center gap-3">
-                      <div className="w-10 h-10 rounded-full bg-gradient-to-br from-zinc-700 to-zinc-800 flex items-center justify-center text-white font-medium">
-                        {entry.username.charAt(0).toUpperCase()}
+                      {/* Rank */}
+                      <div className="w-10 flex-shrink-0 text-center">
+                        <span className={`text-lg md:text-xl font-bold ${entry.rank <= 3 ? "" : "text-zinc-500"}`}>
+                          #{entry.rank}
+                        </span>
                       </div>
-                      <div className="flex items-center gap-2">
-                        <span className="font-medium text-white">{entry.username}</span>
-                        <CheckCircle className="w-4 h-4 text-[#0A84FF]" strokeWidth={2} />
+
+                      {/* Avatar + Username */}
+                      <div className="flex items-center gap-3 flex-1 min-w-0">
+                        <div className="w-10 h-10 rounded-full bg-gradient-to-br from-zinc-700 to-zinc-800 flex items-center justify-center text-white font-medium flex-shrink-0">
+                          {entry.username.charAt(0).toUpperCase()}
+                        </div>
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5">
+                            <span className="font-medium text-white truncate">{entry.username}</span>
+                            <CheckCircle className="w-4 h-4 text-[#0A84FF] flex-shrink-0" strokeWidth={2} />
+                          </div>
+                          {/* Badges inline on mobile */}
+                          <div className="flex items-center gap-1 mt-1 md:hidden">
+                            {(entry.badges || []).slice(0, 4).map((badgeId) => {
+                              const badge = BADGE_CONFIG[badgeId];
+                              if (!badge) return null;
+                              const BadgeIcon = badge.icon;
+                              return (
+                                <BadgeIcon key={badgeId} className={`w-3 h-3 ${badge.color}`} strokeWidth={1.5} title={badge.name} />
+                              );
+                            })}
+                          </div>
+                        </div>
                       </div>
-                    </div>
-                    <div className="col-span-2 text-center">
-                      <div className="inline-flex items-center gap-1 px-3 py-1 rounded-full bg-white/5">
-                        <span className="text-lg font-bold text-white">{entry.reputation || 0}</span>
+
+                      {/* Reputation */}
+                      <div className="hidden sm:flex items-center gap-1 px-3 py-1 rounded-full bg-white/5 flex-shrink-0">
+                        <span className="text-base font-bold text-white">{entry.reputation || 0}</span>
                         <span className="text-xs text-zinc-500">/100</span>
                       </div>
-                    </div>
-                    <div className="col-span-2 flex items-center justify-center gap-1">
-                      {(entry.badges || []).slice(0, 4).map((badgeId) => {
-                        const badge = BADGE_CONFIG[badgeId];
-                        if (!badge) return null;
-                        const BadgeIcon = badge.icon;
-                        return (
-                          <div
-                            key={badgeId}
-                            className="w-7 h-7 rounded-full bg-white/5 border border-white/10 flex items-center justify-center"
-                            title={badge.name}
-                          >
-                            <BadgeIcon className={`w-3.5 h-3.5 ${badge.color}`} strokeWidth={1.5} />
-                          </div>
-                        );
-                      })}
-                      {(!entry.badges || entry.badges.length === 0) && (
-                        <span className="text-xs text-zinc-600">—</span>
-                      )}
-                    </div>
-                    <div className="col-span-1 text-right flex items-center justify-end gap-1">
-                      <span className="font-medium text-sm">{entry.total_debates}</span>
-                    </div>
-                    <div className="col-span-2 text-right flex items-center justify-end gap-2">
-                      <Clock className="w-4 h-4 text-zinc-500" strokeWidth={1.5} />
-                      <span className="font-medium text-sm">{formatTime(entry.total_debate_time)}</span>
-                    </div>
+
+                      {/* Badges (desktop) */}
+                      <div className="hidden md:flex items-center gap-1 flex-shrink-0 min-w-[120px] justify-center">
+                        {(entry.badges || []).slice(0, 4).map((badgeId) => {
+                          const badge = BADGE_CONFIG[badgeId];
+                          if (!badge) return null;
+                          const BadgeIcon = badge.icon;
+                          return (
+                            <div
+                              key={badgeId}
+                              className="w-7 h-7 rounded-full bg-white/5 border border-white/10 flex items-center justify-center"
+                              title={badge.name}
+                            >
+                              <BadgeIcon className={`w-3.5 h-3.5 ${badge.color}`} strokeWidth={1.5} />
+                            </div>
+                          );
+                        })}
+                        {(!entry.badges || entry.badges.length === 0) && (
+                          <span className="text-xs text-zinc-600">—</span>
+                        )}
+                      </div>
+
+                      {/* Stats */}
+                      <div className="flex flex-col items-end gap-1 flex-shrink-0 text-right">
+                        <div className="flex items-center gap-1.5 text-xs sm:text-sm">
+                          <MessageSquare className="w-3.5 h-3.5 text-zinc-500" strokeWidth={1.5} />
+                          <span className="font-medium text-white">{entry.total_debates}</span>
+                        </div>
+                        <div className="flex items-center gap-1.5 text-xs">
+                          <Clock className="w-3.5 h-3.5 text-zinc-500" strokeWidth={1.5} />
+                          <span className="text-zinc-300">{formatTime(entry.total_debate_time)}</span>
+                        </div>
+                      </div>
                     </Link>
                   </motion.div>
                 ))}

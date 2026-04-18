@@ -42,8 +42,9 @@ export default function ReportDialog({ open, onOpenChange, roomId }) {
       await axios.post(`${API}/report`, {
         reported_session_id: roomId || "unknown",
         reason: reason,
-        details: details.trim() || null
-      });
+        details: details.trim() || null,
+        room_id: roomId
+      }, { withCredentials: true });
       
       toast.success("Report submitted. Thank you for helping keep SideSpeak safe.");
       onOpenChange(false);

@@ -13,6 +13,7 @@ import { ScrollArea } from "../components/ui/scroll-area";
 import { toast } from "sonner";
 import ReportDialog from "../components/ReportDialog";
 import RatingDialog from "../components/RatingDialog";
+import DebateSummaryDialog from "../components/DebateSummaryDialog";
 import { useAuth } from "../context/AuthContext";
 
 const BACKEND_URL = process.env.REACT_APP_BACKEND_URL;
@@ -260,14 +261,23 @@ export default function ChatRoom() {
   const handlePartnerLeft = (reason) => {
     toast.info(reason);
     
+    const endedRoomId = roomId;
+    const hadMessages = messages.length > 0;
+    
     // Trigger rating dialog if both users are logged in
-    if (isAuthenticated && partnerInfo?.user_id && roomId) {
+    if (isAuthenticated && partnerInfo?.user_id && endedRoomId) {
       setRatingTarget({
         userId: partnerInfo.user_id,
         username: partnerInfo.username,
-        roomId: roomId
+        roomId: endedRoomId
       });
       setShowRatingDialog(true);
+    }
+    
+    // Show summary if chat had content
+    if (endedRoomId && hadMessages) {
+      setSummaryRoomId(endedRoomId);
+      setShowSummary(true);
     }
     
     setPartnerInfo(null);
@@ -311,17 +321,26 @@ export default function ChatRoom() {
 
   const handleSkip = () => {
     if (socketRef.current?.connected) {
+      const endedRoomId = roomId;
+      const hadMessages = messages.length > 0;
+      
       // Trigger rating dialog if both users are logged in
-      if (isAuthenticated && partnerInfo?.user_id && roomId) {
+      if (isAuthenticated && partnerInfo?.user_id && endedRoomId) {
         setRatingTarget({
           userId: partnerInfo.user_id,
           username: partnerInfo.username,
-          roomId: roomId
+          roomId: endedRoomId
         });
         setShowRatingDialog(true);
       }
       
-      socketRef.current.emit("skip_partner", { room_id: roomId });
+      // Show summary
+      if (endedRoomId && hadMessages) {
+        setSummaryRoomId(endedRoomId);
+        setShowSummary(true);
+      }
+      
+      socketRef.current.emit("skip_partner", { room_id: endedRoomId });
       setMessages([]);
       setRemoteStream(null);
       setPartnerInfo(null);
@@ -761,6 +780,12 @@ export default function ChatRoom() {
         ratedUserId={ratingTarget?.userId}
         ratedUsername={ratingTarget?.username}
         roomId={ratingTarget?.roomId}
+      />
+
+      <DebateSummaryDialog
+        open={showSummary}
+        onClose={() => setShowSummary(false)}
+        roomId={summaryRoomId}
       />
     </div>
   );

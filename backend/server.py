@@ -15,9 +15,11 @@ import jwt
 import secrets
 import asyncio
 import resend
+import json as json_lib
 from emergentintegrations.payments.stripe.checkout import (
     StripeCheckout, CheckoutSessionResponse, CheckoutStatusResponse, CheckoutSessionRequest
 )
+from emergentintegrations.llm.chat import LlmChat, UserMessage
 
 ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / '.env')
@@ -186,6 +188,9 @@ active_sessions: Dict[str, dict] = {}
 # Spectators tracking - room_id -> list of spectator sids
 spectators: Dict[str, List[str]] = {}
 
+# Chat logs per active room - room_id -> list of {sender_sid, sender_user_id, sender_username, message, timestamp}
+chat_logs: Dict[str, List[dict]] = {}
+
 # User SID to user_id mapping for verified users
 sid_to_user: Dict[str, str] = {}
 
@@ -347,6 +352,7 @@ class ReportCreate(BaseModel):
     reported_session_id: str
     reason: str
     details: Optional[str] = None
+    room_id: Optional[str] = None  # Active room ID for chat log capture
 
 class Report(BaseModel):
     model_config = ConfigDict(extra="ignore")
@@ -360,6 +366,12 @@ class Report(BaseModel):
 
 class ReportUpdate(BaseModel):
     status: str  # pending, reviewed, resolved, dismissed
+
+class UserAction(BaseModel):
+    user_id: str
+    reason: str
+    duration_days: Optional[int] = None  # For temp ban. None = permanent
+    report_id: Optional[str] = None
 
 def compute_level(total_debate_time: int) -> int:
     """Level system: 1 level per 10 minutes of debate time, max 100"""
@@ -383,6 +395,9 @@ def user_to_dict(user: dict) -> dict:
     """Convert user doc to safe public dict with level/progress"""
     total_time = user.get("total_debate_time", 0)
     level_info = compute_level_progress(total_time)
+    # Filter unacknowledged warnings for display
+    warnings = user.get("warnings", [])
+    unack_warnings = [w for w in warnings if not w.get("acknowledged")]
     return {
         "id": str(user["_id"]) if "_id" in user else user.get("id"),
         "email": user.get("email"),
@@ -399,7 +414,9 @@ def user_to_dict(user: dict) -> dict:
         "current_streak": user.get("current_streak", 0),
         "longest_streak": user.get("longest_streak", 0),
         "unlocks_shown": user.get("unlocks_shown", []),
-        "is_eligible_for_advanced": total_time >= 1800
+        "is_eligible_for_advanced": total_time >= 1800,
+        "banned": user.get("banned", False),
+        "unack_warnings": unack_warnings
     }
 
 
@@ -446,6 +463,12 @@ async def handle_user_disconnect(sid):
         session = active_sessions[sid]
         partner_sid = session.get('partner_sid')
         room_id = session.get('room_id')
+        start_time = session.get('started_at')
+        
+        # Archive the debate session with chat logs
+        if room_id and start_time:
+            duration = (datetime.now(timezone.utc) - datetime.fromisoformat(start_time)).seconds
+            await archive_debate_session(room_id, session, duration)
         
         if partner_sid and partner_sid in active_sessions:
             await sio.emit('partner_disconnected', {'room_id': room_id}, room=partner_sid)
@@ -457,12 +480,145 @@ async def handle_user_disconnect(sid):
                 await sio.emit('debate_ended', {'room_id': room_id}, room=spec_sid)
             del spectators[room_id]
         
+        # Clear chat logs from memory
+        if room_id in chat_logs:
+            del chat_logs[room_id]
+        
         del active_sessions[sid]
 
 async def update_spectator_count(room_id):
     """Update spectator count for all participants in a room"""
     count = len(spectators.get(room_id, []))
     await sio.emit('spectator_count', {'count': count, 'room_id': room_id}, room=room_id)
+
+async def archive_debate_session(room_id: str, session: dict, duration_seconds: int):
+    """Persist debate session with chat logs + trigger async AI summary"""
+    if not room_id:
+        return
+    
+    logs = chat_logs.get(room_id, [])
+    user_info = session.get('user_info', {})
+    partner_sid = session.get('partner_sid')
+    partner_info = {}
+    if partner_sid and partner_sid in active_sessions:
+        partner_info = active_sessions[partner_sid].get('user_info', {})
+    
+    # Upsert session record
+    existing = await db.debate_sessions.find_one({"room_id": room_id})
+    if not existing:
+        await db.debate_sessions.insert_one({
+            "room_id": room_id,
+            "started_at": session.get('started_at'),
+            "ended_at": datetime.now(timezone.utc).isoformat(),
+            "duration_seconds": duration_seconds,
+            "topic": session.get('topic'),
+            "intensity": session.get('intensity'),
+            "participant_1": {
+                "user_id": user_info.get('user_id'),
+                "username": user_info.get('username'),
+                "stance": user_info.get('stance'),
+                "country": user_info.get('country')
+            },
+            "participant_2": {
+                "user_id": partner_info.get('user_id'),
+                "username": partner_info.get('username'),
+                "stance": partner_info.get('stance'),
+                "country": partner_info.get('country')
+            },
+            "chat_logs": logs,
+            "summary": None
+        })
+        
+        # Trigger summary generation if there's enough content
+        if len(logs) >= 3:
+            asyncio.create_task(generate_debate_summary(room_id))
+
+async def generate_debate_summary(room_id: str):
+    """Use Claude Sonnet 4.5 via Emergent LLM Key to summarize a debate"""
+    api_key = os.environ.get("EMERGENT_LLM_KEY")
+    if not api_key:
+        logger.warning("EMERGENT_LLM_KEY not configured - skipping summary generation")
+        return
+    
+    session = await db.debate_sessions.find_one({"room_id": room_id})
+    if not session or session.get("summary"):
+        return
+    
+    logs = session.get("chat_logs", [])
+    if not logs:
+        return
+    
+    topic = session.get("topic", {})
+    p1 = session.get("participant_1", {})
+    p2 = session.get("participant_2", {})
+    
+    # Build chat transcript
+    transcript_lines = []
+    for msg in logs:
+        sender = msg.get("sender_username") or f"User-{msg.get('sender_stance','?')}"
+        stance = msg.get("sender_stance", "?").upper()
+        transcript_lines.append(f"[{stance}] {sender}: {msg.get('message','')}")
+    transcript = "\n".join(transcript_lines)
+    
+    system_msg = """You are an impartial debate analyst. You analyze political debates between two people with opposing views and produce concise, neutral summaries.
+
+Respond with ONLY a valid JSON object matching this exact schema, no markdown, no extra text:
+{
+  "main_topics": ["topic1", "topic2", "topic3"],
+  "disagreements": ["disagreement1", "disagreement2"],
+  "tone": "calm" | "heated" | "respectful" | "mixed",
+  "one_line_summary": "single sentence neutral summary"
+}
+
+Rules:
+- main_topics: 2-5 specific subjects discussed (not generic like "politics")
+- disagreements: 1-4 specific points where the two sides clashed
+- tone: single value based on language used
+- one_line_summary: neutral, 1 sentence, under 25 words
+- Be completely neutral - don't take sides"""
+    
+    user_text = f"""Debate prompt: {topic.get('topic', 'None specified')}
+Category: {topic.get('category', 'general')}
+
+Participant 1 ({p1.get('stance','?').upper()} from {p1.get('country','?')}): {p1.get('username') or 'Anonymous'}
+Participant 2 ({p2.get('stance','?').upper()} from {p2.get('country','?')}): {p2.get('username') or 'Anonymous'}
+
+--- TRANSCRIPT ---
+{transcript}
+--- END TRANSCRIPT ---
+
+Analyze and respond with JSON only."""
+    
+    try:
+        chat = LlmChat(
+            api_key=api_key,
+            session_id=f"debate-summary-{room_id}",
+            system_message=system_msg
+        ).with_model("anthropic", "claude-sonnet-4-5-20250929")
+        
+        response = await chat.send_message(UserMessage(text=user_text))
+        
+        # Parse JSON (Claude may wrap in markdown)
+        cleaned = response.strip()
+        if cleaned.startswith("```"):
+            cleaned = cleaned.split("```")[1]
+            if cleaned.startswith("json"):
+                cleaned = cleaned[4:]
+            cleaned = cleaned.strip()
+        
+        summary = json_lib.loads(cleaned)
+        
+        await db.debate_sessions.update_one(
+            {"room_id": room_id},
+            {"$set": {"summary": summary, "summary_generated_at": datetime.now(timezone.utc).isoformat()}}
+        )
+        logger.info(f"Generated summary for debate {room_id}")
+    except Exception as e:
+        logger.error(f"Failed to generate summary for {room_id}: {e}")
+        await db.debate_sessions.update_one(
+            {"room_id": room_id},
+            {"$set": {"summary_error": str(e)}}
+        )
 
 async def update_streak_and_history(user_id: str, session: dict, duration: int):
     """Update user's debate streak and log match history"""
@@ -743,11 +899,20 @@ async def skip_partner(sid, data):
             )
             await update_streak_and_history(user_id, session, duration)
     
+    # Archive debate session
+    if room_id and start_time:
+        duration = (datetime.now(timezone.utc) - datetime.fromisoformat(start_time)).seconds
+        await archive_debate_session(room_id, session, duration)
+    
     # Notify spectators
     if room_id in spectators:
         for spec_sid in spectators[room_id]:
             await sio.emit('debate_ended', {'room_id': room_id}, room=spec_sid)
         del spectators[room_id]
+    
+    # Clear chat logs from memory
+    if room_id in chat_logs:
+        del chat_logs[room_id]
     
     # Notify partner they were skipped
     if partner_sid:
@@ -848,21 +1013,41 @@ async def send_chat_message(sid, data):
     if sid not in active_sessions:
         return
     
-    room_id = active_sessions[sid].get('room_id')
+    session = active_sessions[sid]
+    room_id = session.get('room_id')
     message = data.get('message', '').strip()
     
     if not message or not room_id:
         return
     
+    user_info = session.get('user_info', {})
+    
     chat_data = {
         'sender_sid': sid,
+        'sender_user_id': user_info.get('user_id'),
+        'sender_username': user_info.get('username'),
+        'sender_stance': user_info.get('stance'),
         'message': message,
         'timestamp': datetime.now(timezone.utc).isoformat(),
         'room_id': room_id
     }
     
+    # Store in chat log for this room
+    if room_id not in chat_logs:
+        chat_logs[room_id] = []
+    chat_logs[room_id].append({
+        'sender_sid': sid,
+        'sender_user_id': user_info.get('user_id'),
+        'sender_username': user_info.get('username'),
+        'sender_stance': user_info.get('stance'),
+        'message': message,
+        'timestamp': chat_data['timestamp']
+    })
+    # Keep log bounded (last 500 messages)
+    if len(chat_logs[room_id]) > 500:
+        chat_logs[room_id] = chat_logs[room_id][-500:]
+    
     await sio.emit('chat_message', chat_data, room=room_id)
-    # Also send to spectators
     if room_id in spectators:
         await sio.emit('chat_message', chat_data, room=f"spectate_{room_id}")
 
@@ -945,6 +1130,35 @@ async def login(user_data: UserLogin, response: Response):
     
     if not user or not verify_password(user_data.password, user["password_hash"]):
         raise HTTPException(status_code=401, detail="Invalid email or password")
+    
+    # Check ban status
+    if user.get("banned"):
+        ban_info = user.get("ban_info", {})
+        banned_until = ban_info.get("banned_until")
+        is_permanent = ban_info.get("is_permanent", True)
+        
+        # Auto-unban if temp ban expired
+        if banned_until and not is_permanent:
+            try:
+                expiry = datetime.fromisoformat(banned_until)
+                if expiry.tzinfo is None:
+                    expiry = expiry.replace(tzinfo=timezone.utc)
+                if datetime.now(timezone.utc) >= expiry:
+                    await db.users.update_one(
+                        {"_id": user["_id"]},
+                        {"$set": {"banned": False}, "$unset": {"ban_info": ""}}
+                    )
+                else:
+                    raise HTTPException(
+                        status_code=403,
+                        detail=f"Account banned until {banned_until[:10]}. Reason: {ban_info.get('reason', 'Rule violation')}"
+                    )
+            except HTTPException:
+                raise
+            except Exception:
+                raise HTTPException(status_code=403, detail=f"Account banned. Reason: {ban_info.get('reason', 'Rule violation')}")
+        else:
+            raise HTTPException(status_code=403, detail=f"Account permanently banned. Reason: {ban_info.get('reason', 'Rule violation')}")
     
     user_id = str(user["_id"])
     access_token = create_access_token(user_id, email)
@@ -1416,9 +1630,35 @@ async def get_queue_status():
 
 # Reports
 @fastapi_app.post("/api/report", response_model=Report)
-async def create_report(report_data: ReportCreate):
+async def create_report(report_data: ReportCreate, request: Request):
+    # Capture chat logs for the reported room if available
+    captured_logs = []
+    room_info = {}
+    if report_data.room_id:
+        # From in-memory active room
+        captured_logs = chat_logs.get(report_data.room_id, []).copy()
+        # Or from archived debate session
+        if not captured_logs:
+            archived = await db.debate_sessions.find_one({"room_id": report_data.room_id})
+            if archived:
+                captured_logs = archived.get("chat_logs", [])
+                room_info = {
+                    "topic": archived.get("topic"),
+                    "participant_1": archived.get("participant_1"),
+                    "participant_2": archived.get("participant_2")
+                }
+    
+    # Try to identify reporter if logged in
+    reporter_user_id = None
+    try:
+        reporter = await get_current_user_optional(request)
+        if reporter:
+            reporter_user_id = reporter.get("id")
+    except Exception:
+        pass
+    
     report = Report(
-        reporter_session_id="anonymous",
+        reporter_session_id=reporter_user_id or "anonymous",
         reported_session_id=report_data.reported_session_id,
         reason=report_data.reason,
         details=report_data.details,
@@ -1427,6 +1667,10 @@ async def create_report(report_data: ReportCreate):
     
     doc = report.model_dump()
     doc['timestamp'] = doc['timestamp'].isoformat()
+    doc['chat_logs'] = captured_logs
+    doc['room_id'] = report_data.room_id
+    doc['room_info'] = room_info
+    doc['reporter_user_id'] = reporter_user_id
     
     await db.reports.insert_one(doc)
     return report
@@ -1436,7 +1680,7 @@ async def create_report(report_data: ReportCreate):
 async def get_all_reports(user: dict = Depends(get_admin_user)):
     reports = await db.reports.find({}, {"_id": 0}).sort("timestamp", -1).to_list(1000)
     for r in reports:
-        if isinstance(r['timestamp'], str):
+        if isinstance(r.get('timestamp'), str):
             r['timestamp'] = datetime.fromisoformat(r['timestamp'])
     return reports
 
@@ -1449,6 +1693,138 @@ async def update_report(report_id: str, update: ReportUpdate, user: dict = Depen
     if result.modified_count == 0:
         raise HTTPException(status_code=404, detail="Report not found")
     return {"message": "Report updated"}
+
+@fastapi_app.post("/api/admin/users/warn")
+async def warn_user(action: UserAction, admin: dict = Depends(get_admin_user)):
+    """Issue a warning to a user"""
+    try:
+        oid = ObjectId(action.user_id)
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid user id")
+    
+    warning = {
+        "id": str(uuid.uuid4()),
+        "reason": action.reason,
+        "issued_by": admin["id"],
+        "issued_at": datetime.now(timezone.utc).isoformat(),
+        "report_id": action.report_id,
+        "acknowledged": False
+    }
+    
+    result = await db.users.update_one(
+        {"_id": oid},
+        {"$push": {"warnings": warning}}
+    )
+    if result.modified_count == 0:
+        raise HTTPException(status_code=404, detail="User not found")
+    
+    # Mark report as resolved if linked
+    if action.report_id:
+        await db.reports.update_one(
+            {"id": action.report_id},
+            {"$set": {"status": "resolved", "action_taken": "warned", "reviewed_by": admin["id"], "reviewed_at": datetime.now(timezone.utc).isoformat()}}
+        )
+    
+    return {"message": "User warned", "warning": warning}
+
+@fastapi_app.post("/api/admin/users/ban")
+async def ban_user(action: UserAction, admin: dict = Depends(get_admin_user)):
+    """Ban a user - permanently if duration_days is None, otherwise temp ban"""
+    try:
+        oid = ObjectId(action.user_id)
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid user id")
+    
+    now = datetime.now(timezone.utc)
+    banned_until = None
+    if action.duration_days and action.duration_days > 0:
+        banned_until = (now + timedelta(days=action.duration_days)).isoformat()
+    
+    ban_record = {
+        "banned_at": now.isoformat(),
+        "banned_until": banned_until,  # None = permanent
+        "reason": action.reason,
+        "issued_by": admin["id"],
+        "report_id": action.report_id,
+        "is_permanent": action.duration_days is None
+    }
+    
+    result = await db.users.update_one(
+        {"_id": oid},
+        {"$set": {"banned": True, "ban_info": ban_record}}
+    )
+    if result.modified_count == 0:
+        raise HTTPException(status_code=404, detail="User not found")
+    
+    # Mark report as resolved
+    if action.report_id:
+        await db.reports.update_one(
+            {"id": action.report_id},
+            {"$set": {"status": "resolved", "action_taken": "banned", "reviewed_by": admin["id"], "reviewed_at": now.isoformat()}}
+        )
+    
+    return {"message": "User banned", "ban": ban_record}
+
+@fastapi_app.post("/api/admin/users/unban/{user_id}")
+async def unban_user(user_id: str, admin: dict = Depends(get_admin_user)):
+    """Remove a ban from a user"""
+    try:
+        oid = ObjectId(user_id)
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid user id")
+    
+    result = await db.users.update_one(
+        {"_id": oid},
+        {"$set": {"banned": False}, "$unset": {"ban_info": ""}}
+    )
+    if result.matched_count == 0:
+        raise HTTPException(status_code=404, detail="User not found")
+    return {"message": "User unbanned"}
+
+@fastapi_app.post("/api/warnings/acknowledge/{warning_id}")
+async def acknowledge_warning(warning_id: str, user: dict = Depends(get_current_user)):
+    """User acknowledges a warning so it stops showing"""
+    await db.users.update_one(
+        {"_id": ObjectId(user["id"]), "warnings.id": warning_id},
+        {"$set": {"warnings.$.acknowledged": True}}
+    )
+    return {"message": "Warning acknowledged"}
+
+# Debate Summary
+@fastapi_app.get("/api/debate/{room_id}/summary")
+async def get_debate_summary(room_id: str):
+    """Get AI-generated summary of a debate. If not yet generated and logs exist, trigger generation."""
+    session = await db.debate_sessions.find_one({"room_id": room_id}, {"_id": 0})
+    if not session:
+        raise HTTPException(status_code=404, detail="Debate session not found")
+    
+    summary = session.get("summary")
+    if summary:
+        return {
+            "status": "ready",
+            "summary": summary,
+            "topic": session.get("topic"),
+            "duration_seconds": session.get("duration_seconds"),
+            "message_count": len(session.get("chat_logs", [])),
+            "participants": {
+                "1": session.get("participant_1"),
+                "2": session.get("participant_2")
+            }
+        }
+    
+    if session.get("summary_error"):
+        return {
+            "status": "error",
+            "error": session.get("summary_error")
+        }
+    
+    # Trigger generation if not started yet
+    logs = session.get("chat_logs", [])
+    if len(logs) >= 3:
+        asyncio.create_task(generate_debate_summary(room_id))
+        return {"status": "generating"}
+    
+    return {"status": "insufficient_data", "message": "Not enough messages to summarize"}
 
 @fastapi_app.get("/api/admin/stats")
 async def get_admin_stats(user: dict = Depends(get_admin_user)):
@@ -1584,14 +1960,28 @@ fastapi_app.add_middleware(
 )
 
 async def seed_admin():
-    admin_email = os.environ.get("ADMIN_EMAIL", "admin@sidespeak.com")
+    admin_email = os.environ.get("ADMIN_EMAIL", "finshaw09@yahoo.com").lower()
     admin_password = os.environ.get("ADMIN_PASSWORD", "admin123")
+    
+    # Demote old default admin if exists and different from configured
+    if admin_email != "admin@sidespeak.com":
+        await db.users.update_one(
+            {"email": "admin@sidespeak.com"},
+            {"$set": {"role": "user"}}
+        )
     
     existing = await db.users.find_one({"email": admin_email})
     if existing is None:
+        # Ensure username is unique
+        base_username = "Admin"
+        username = base_username
+        suffix = 1
+        while await db.users.find_one({"username": username}):
+            suffix += 1
+            username = f"{base_username}{suffix}"
         await db.users.insert_one({
             "email": admin_email,
-            "username": "Admin",
+            "username": username,
             "password_hash": hash_password(admin_password),
             "is_verified": True,
             "email_verified": True,
@@ -1600,19 +1990,18 @@ async def seed_admin():
             "total_debates": 0,
             "created_at": datetime.now(timezone.utc)
         })
-        logger.info(f"Admin user created: {admin_email}")
+        logger.info(f"Admin user created: {admin_email} (password: {admin_password})")
     else:
-        # Ensure admin has email_verified = True
+        # Ensure admin role + verified email + correct password
+        update_doc = {"email_verified": True, "role": "admin", "is_verified": True}
+        if not verify_password(admin_password, existing["password_hash"]):
+            update_doc["password_hash"] = hash_password(admin_password)
+            logger.info("Admin password updated")
         await db.users.update_one(
             {"email": admin_email},
-            {"$set": {"email_verified": True}}
+            {"$set": update_doc}
         )
-        if not verify_password(admin_password, existing["password_hash"]):
-            await db.users.update_one(
-                {"email": admin_email},
-                {"$set": {"password_hash": hash_password(admin_password)}}
-            )
-            logger.info("Admin password updated")
+        logger.info(f"Admin user ensured: {admin_email}")
 
 @fastapi_app.on_event("startup")
 async def startup():

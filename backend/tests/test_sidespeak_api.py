@@ -15,8 +15,8 @@ BASE_URL = os.environ.get('REACT_APP_BACKEND_URL', '').rstrip('/')
 if not BASE_URL:
     BASE_URL = "https://side-speak.preview.emergentagent.com"
 
-# Test credentials
-ADMIN_EMAIL = "admin@sidespeak.com"
+# Test credentials - Updated to new admin (old admin demoted to user)
+ADMIN_EMAIL = "finshaw09@yahoo.com"
 ADMIN_PASSWORD = "admin123"
 
 

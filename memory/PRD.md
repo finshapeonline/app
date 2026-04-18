@@ -3,57 +3,50 @@
 ## Original Problem Statement
 Build a random chat platform focused on matching users based on political views. Features include live webcam/microphone functionality (WebRTC), text chat, political side selection (left=blue, right=red), automatic matching with opposing views, skip button, and anonymous fast communication. Political sides from top 5 major countries of each continent. Moderation/reporting features required. Design: Modern, minimal, Apple-like.
 
-## User Personas
-1. **Political Enthusiast** - Wants to debate and understand opposing views
-2. **Curious Observer** - Interested in hearing different perspectives anonymously
-3. **Global Citizen** - Wants to discuss politics with people from different countries
+## Extensions Added (v2 - Feb 2026)
+- Admin dashboard for reviewing reports
+- Verified accounts via $5 Stripe payment
+- Leaderboard for verified users (time online, debates count, reputation, badges)
+- Spectate mode for live debates with eyeball indicator and spectator count
+- Match preferences: match with verified-only
+- Debate topics / prompts for discussion
 
-## Core Requirements (Static)
-- [x] Anonymous video/audio chat via WebRTC
-- [x] Text chat alongside video
-- [x] Political stance selection (Left/Right)
-- [x] Continent and country selection (6 continents, 5 countries each)
-- [x] Automatic matchmaking with opposing views
-- [x] Skip/Next button to find new partner
-- [x] Report user functionality
-- [x] Blue theme for Left, Red theme for Right
-- [x] Modern, minimal Apple-like design
+## Extensions Added (v3 - Feb 2026)
+- **Topic selection** (8 categories: economy, immigration, healthcare, climate, technology, social, defense, rights)
+- **Intensity level** (casual or serious debate)
+- **Skill level** (beginner or experienced)
+- **Post-chat ratings**: Respectful / Good Arguments / Would Debate Again
+- **Reputation score** (0-100) computed from ratings
+- **Badges**: Calm Debater, Fact-Based, Popular, Veteran, Marathon, Early Adopter
+- **Stripe integration** (replacing mock payment) with checkout + webhook + polling
 
 ## Architecture
 - **Frontend**: React 19 + Tailwind CSS + Framer Motion
-- **Backend**: FastAPI + Socket.IO (python-socketio)
+- **Backend**: FastAPI + Socket.IO + JWT auth + bcrypt
 - **Database**: MongoDB
-- **Real-time**: WebRTC (peer-to-peer) + Socket.IO (signaling)
+- **Real-time**: WebRTC (peer-to-peer) + Socket.IO (signaling, matchmaking, spectating)
+- **Payments**: Stripe Checkout (via emergentintegrations library)
 
-## What's Been Implemented (January 2026)
-1. **Landing Page** - Beautiful blue/red split background, Get Started CTA, queue status display
-2. **Selection Flow** - 3-step wizard: Continent → Country → Political Stance
-3. **Chat Room** - Dual video feed layout, glassmorphism control bar
-4. **WebRTC Integration** - Full peer-to-peer video/audio with ICE candidates
-5. **Socket.IO Signaling** - Real-time matchmaking, room management, chat messages
-6. **Skip Functionality** - Disconnect and auto-rematch with new opponent
-7. **Report System** - 6 report reasons with optional details, stored in MongoDB
-8. **Responsive Design** - Works on desktop and mobile
-
-## Prioritized Backlog
-
-### P0 (Critical)
-- All P0 features implemented ✓
-
-### P1 (Important)
-- Add user feedback on report submission
-- Implement rate limiting on matchmaking
-- Add connection quality indicator
-
-### P2 (Nice to Have)
-- Add topic suggestions for debates
-- Implement debate timer/rounds
-- Add emoji reactions during chat
-- Dark/light theme toggle
-- Language preference matching
+## What's Been Implemented
+- Complete landing → continent → country → stance → topics → intensity/skill flow
+- WebRTC video/audio with controls (mute, camera, skip, report, chat)
+- Socket.IO matchmaking with scoring (intensity + skill + topic overlap)
+- Spectate mode with live debate list and live chat view
+- Leaderboard with reputation, badges, debates, and time online
+- Admin dashboard (stats, reports, users)
+- Email/password auth with JWT in httpOnly cookies
+- Stripe payment for $5 verification with success/cancel pages + status polling
+- Post-chat rating dialog (only for authenticated users rating other authenticated users)
+- Auto-computed reputation (avg of 3 rating percentages) and badges
 
 ## Next Tasks
-1. Test with actual users for real WebRTC connections
-2. Add TURN server for NAT traversal (required for production)
-3. Implement admin dashboard for viewing reports
-4. Add analytics for match durations and user engagement
+- TURN server for production WebRTC NAT traversal
+- Real-time notification of new badge unlocks
+- User profile page (public view with badges & stats)
+- Email verification
+- Rate limiting
+
+## Notes
+- Stripe is using test key `sk_test_emergent`
+- Admin credentials: admin@sidespeak.com / admin123
+- Anonymous users can still use the platform; ratings only exist between authenticated users

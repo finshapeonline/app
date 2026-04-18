@@ -808,25 +808,41 @@ async def get_checkout_status(session_id: str, http_request: Request):
     webhook_url = f"{host_url}api/webhook/stripe"
     stripe_checkout = StripeCheckout(api_key=api_key, webhook_url=webhook_url)
     
-    status_response: CheckoutStatusResponse = await stripe_checkout.get_checkout_status(session_id)
-    
-    # Find transaction
+    # Find transaction first
     transaction = await db.payment_transactions.find_one({"session_id": session_id})
     if not transaction:
         raise HTTPException(status_code=404, detail="Transaction not found")
     
-    # Update transaction status
-    await db.payment_transactions.update_one(
-        {"session_id": session_id},
-        {"$set": {
-            "payment_status": status_response.payment_status,
-            "status": status_response.status,
-            "updated_at": datetime.now(timezone.utc).isoformat()
-        }}
-    )
+    # Try to get status from Stripe (may fail due to library bug)
+    payment_status = transaction.get("payment_status", "pending")
+    status_val = transaction.get("status", "pending")
+    amount_total = int(transaction.get("amount", 5.0) * 100)
+    currency = transaction.get("currency", "usd")
+    
+    try:
+        status_response: CheckoutStatusResponse = await stripe_checkout.get_checkout_status(session_id)
+        payment_status = status_response.payment_status
+        status_val = status_response.status
+        amount_total = status_response.amount_total
+        currency = status_response.currency
+        
+        # Update transaction status
+        await db.payment_transactions.update_one(
+            {"session_id": session_id},
+            {"$set": {
+                "payment_status": payment_status,
+                "status": status_val,
+                "updated_at": datetime.now(timezone.utc).isoformat()
+            }}
+        )
+    except Exception as e:
+        logger.warning(f"Stripe status check failed, using cached/webhook status: {e}")
+        # Fall back to our stored status (webhook will update it)
     
     # Grant verification ONLY if paid and not already granted (prevent duplicate grants)
-    if status_response.payment_status == "paid" and transaction.get("verification_granted") != True:
+    # Re-fetch transaction to get latest webhook updates
+    transaction = await db.payment_transactions.find_one({"session_id": session_id})
+    if transaction and transaction.get("payment_status") == "paid" and not transaction.get("verification_granted"):
         user_id = transaction.get("user_id")
         if user_id:
             await db.users.update_one(
@@ -839,10 +855,10 @@ async def get_checkout_status(session_id: str, http_request: Request):
             )
     
     return {
-        "status": status_response.status,
-        "payment_status": status_response.payment_status,
-        "amount_total": status_response.amount_total,
-        "currency": status_response.currency
+        "status": status_val,
+        "payment_status": payment_status,
+        "amount_total": amount_total,
+        "currency": currency
     }
 
 @fastapi_app.post("/api/webhook/stripe")

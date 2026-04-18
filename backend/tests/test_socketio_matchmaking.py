@@ -150,8 +150,11 @@ async def test_matchmaking_with_topics_intensity_skill():
         assert 'topic' in match2, "Topic not included in match data"
         
         # Verify intensity/skill are passed through
-        assert match1.get('partner_intensity') == 'serious', "Partner intensity not passed"
-        assert match1.get('partner_skill') == 'experienced', "Partner skill not passed"
+        # Note: Server-side unlock gating forces serious->casual and experienced->beginner
+        # for users without 30+ min debate time (is_eligible_for_advanced=False)
+        # Since test users have no debate time, they get downgraded to casual/beginner
+        assert match1.get('partner_intensity') == 'casual', "Partner intensity should be forced to casual for ineligible users"
+        assert match1.get('partner_skill') == 'beginner', "Partner skill should be forced to beginner for ineligible users"
         
     finally:
         await client1.disconnect()
@@ -245,7 +248,15 @@ async def test_matchmaking_topic_overlap_scoring():
     client1 = socketio.AsyncClient()
     client2 = socketio.AsyncClient()
     
-    events = {1: {}, 2: {}}
+    events = {1: {'connected': False}, 2: {'connected': False}}
+    
+    @client1.event
+    async def connection_established(data):
+        events[1]['connected'] = True
+    
+    @client2.event
+    async def connection_established(data):
+        events[2]['connected'] = True
     
     @client1.event
     async def match_found(data):
@@ -260,6 +271,10 @@ async def test_matchmaking_topic_overlap_scoring():
         await client2.connect(BASE_URL, socketio_path=SOCKET_PATH, transports=['websocket', 'polling'])
         await asyncio.sleep(2)
         
+        # Verify connections
+        assert events[1]['connected'], "Client 1 did not connect"
+        assert events[2]['connected'], "Client 2 did not connect"
+        
         # Client 1: interested in economy, healthcare, climate
         await client1.emit("join_matchmaking", {
             "country": "US",
@@ -269,7 +284,7 @@ async def test_matchmaking_topic_overlap_scoring():
             "skill": "beginner"
         })
         
-        await asyncio.sleep(0.5)
+        await asyncio.sleep(1)
         
         # Client 2: interested in economy, climate (2 overlapping topics)
         await client2.emit("join_matchmaking", {
@@ -280,11 +295,11 @@ async def test_matchmaking_topic_overlap_scoring():
             "skill": "beginner"
         })
         
-        await asyncio.sleep(3)
+        await asyncio.sleep(5)
         
         # Both should match
-        assert 'match' in events[1], "Client 1 not matched"
-        assert 'match' in events[2], "Client 2 not matched"
+        assert 'match' in events[1], f"Client 1 not matched. Events: {events[1]}"
+        assert 'match' in events[2], f"Client 2 not matched. Events: {events[2]}"
         
         # Verify topic is from shared interests
         match1 = events[1]['match']

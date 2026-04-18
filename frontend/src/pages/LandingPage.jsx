@@ -5,12 +5,13 @@ import {
   ChevronRight, Globe, Users, Shield, ArrowLeft, 
   Trophy, Eye, CheckCircle, User, LogOut, Sparkles,
   TrendingUp, Heart, Leaf, Cpu, Scale, Zap, Target,
-  GraduationCap
+  GraduationCap, Lock, History, ScrollText
 } from "lucide-react";
 import { Button } from "../components/ui/button";
 import { Switch } from "../components/ui/switch";
 import { Label } from "../components/ui/label";
 import { useAuth } from "../context/AuthContext";
+import UnlockAnimation from "../components/UnlockAnimation";
 import axios from "axios";
 import { toast } from "sonner";
 
@@ -45,6 +46,15 @@ export default function LandingPage() {
   const [verifiedOnly, setVerifiedOnly] = useState(false);
   const [showVerifyModal, setShowVerifyModal] = useState(false);
   const [isPurchasing, setIsPurchasing] = useState(false);
+  const [showUnlockAnim, setShowUnlockAnim] = useState(false);
+
+  // Unlock logic
+  const UNLOCK_THRESHOLD_SECONDS = 1800; // 30 min
+  const totalDebateTime = user?.total_debate_time || 0;
+  const isEligibleForAdvanced = isAuthenticated && totalDebateTime >= UNLOCK_THRESHOLD_SECONDS;
+  const unlockProgress = Math.min(100, Math.round((totalDebateTime / UNLOCK_THRESHOLD_SECONDS) * 100));
+  const minutesRemaining = Math.max(0, Math.ceil((UNLOCK_THRESHOLD_SECONDS - totalDebateTime) / 60));
+  const alreadyAcknowledged = (user?.unlocks_shown || []).includes("advanced_modes");
 
   useEffect(() => {
     fetchPoliticalData();
@@ -53,6 +63,13 @@ export default function LandingPage() {
     const interval = setInterval(fetchQueueStatus, 5000);
     return () => clearInterval(interval);
   }, []);
+
+  // Trigger unlock animation when user enters preferences step and just became eligible
+  useEffect(() => {
+    if (step === "preferences" && isEligibleForAdvanced && !alreadyAcknowledged) {
+      setShowUnlockAnim(true);
+    }
+  }, [step, isEligibleForAdvanced, alreadyAcknowledged]);
 
   const fetchPoliticalData = async () => {
     try {
@@ -167,6 +184,15 @@ export default function LandingPage() {
           
           <div className="flex items-center gap-3">
             <Link
+              to="/rules"
+              data-testid="rules-nav-btn"
+              className="flex items-center gap-2 text-zinc-400 hover:text-white transition-colors glass px-4 py-2 rounded-full"
+            >
+              <ScrollText className="w-4 h-4" strokeWidth={1.5} />
+              <span className="hidden sm:inline">Rules</span>
+            </Link>
+
+            <Link
               to="/spectate"
               data-testid="spectate-nav-btn"
               className="flex items-center gap-2 text-zinc-400 hover:text-white transition-colors glass px-4 py-2 rounded-full"
@@ -183,6 +209,17 @@ export default function LandingPage() {
               <Trophy className="w-4 h-4" strokeWidth={1.5} />
               <span className="hidden sm:inline">Leaderboard</span>
             </Link>
+
+            {isAuthenticated && (
+              <Link
+                to="/history"
+                data-testid="history-nav-btn"
+                className="flex items-center gap-2 text-zinc-400 hover:text-white transition-colors glass px-4 py-2 rounded-full"
+              >
+                <History className="w-4 h-4" strokeWidth={1.5} />
+                <span className="hidden sm:inline">History</span>
+              </Link>
+            )}
 
             {isAuthenticated ? (
               <div className="flex items-center gap-2">
@@ -619,18 +656,39 @@ export default function LandingPage() {
                   </motion.button>
                   <motion.button
                     data-testid="intensity-serious"
-                    onClick={() => setSelectedIntensity("serious")}
-                    className={`p-6 rounded-2xl border transition-all ${
-                      selectedIntensity === "serious"
-                        ? "bg-white/15 border-white/40 text-white"
-                        : "glass hover:bg-white/10 text-zinc-300"
+                    onClick={() => {
+                      if (isEligibleForAdvanced) setSelectedIntensity("serious");
+                      else if (!isAuthenticated) toast.info("Sign in and debate for 30 min to unlock Serious Mode");
+                      else toast.info(`${minutesRemaining} more min of debate time to unlock`);
+                    }}
+                    className={`relative p-6 rounded-2xl border transition-all ${
+                      !isEligibleForAdvanced
+                        ? "glass opacity-60 cursor-not-allowed text-zinc-500"
+                        : selectedIntensity === "serious"
+                          ? "bg-white/15 border-white/40 text-white"
+                          : "glass hover:bg-white/10 text-zinc-300"
                     }`}
-                    whileHover={{ scale: 1.02 }}
-                    whileTap={{ scale: 0.98 }}
+                    whileHover={isEligibleForAdvanced ? { scale: 1.02 } : {}}
+                    whileTap={isEligibleForAdvanced ? { scale: 0.98 } : {}}
                   >
-                    <Zap className="w-8 h-8 mx-auto mb-3 text-yellow-400" strokeWidth={1.5} />
+                    {!isEligibleForAdvanced && (
+                      <div className="absolute top-3 right-3">
+                        <Lock className="w-4 h-4 text-zinc-500" strokeWidth={1.5} />
+                      </div>
+                    )}
+                    <Zap className={`w-8 h-8 mx-auto mb-3 ${isEligibleForAdvanced ? "text-yellow-400" : "text-zinc-600"}`} strokeWidth={1.5} />
                     <h3 className="font-medium mb-1">Serious Debate</h3>
-                    <p className="text-xs text-zinc-500">Formal arguments & logic</p>
+                    <p className="text-xs text-zinc-500">
+                      {isEligibleForAdvanced ? "Formal arguments & logic" : isAuthenticated ? `${minutesRemaining} min to unlock` : "Sign in to unlock"}
+                    </p>
+                    {isAuthenticated && !isEligibleForAdvanced && (
+                      <div className="mt-3 h-1 rounded-full bg-white/5 overflow-hidden">
+                        <div
+                          className="h-full bg-gradient-to-r from-yellow-500 to-amber-500"
+                          style={{ width: `${unlockProgress}%` }}
+                        />
+                      </div>
+                    )}
                   </motion.button>
                 </div>
               </div>
@@ -656,18 +714,39 @@ export default function LandingPage() {
                   </motion.button>
                   <motion.button
                     data-testid="skill-experienced"
-                    onClick={() => setSelectedSkill("experienced")}
-                    className={`p-6 rounded-2xl border transition-all ${
-                      selectedSkill === "experienced"
-                        ? "bg-white/15 border-white/40 text-white"
-                        : "glass hover:bg-white/10 text-zinc-300"
+                    onClick={() => {
+                      if (isEligibleForAdvanced) setSelectedSkill("experienced");
+                      else if (!isAuthenticated) toast.info("Sign in and debate for 30 min to unlock Experienced");
+                      else toast.info(`${minutesRemaining} more min of debate time to unlock`);
+                    }}
+                    className={`relative p-6 rounded-2xl border transition-all ${
+                      !isEligibleForAdvanced
+                        ? "glass opacity-60 cursor-not-allowed text-zinc-500"
+                        : selectedSkill === "experienced"
+                          ? "bg-white/15 border-white/40 text-white"
+                          : "glass hover:bg-white/10 text-zinc-300"
                     }`}
-                    whileHover={{ scale: 1.02 }}
-                    whileTap={{ scale: 0.98 }}
+                    whileHover={isEligibleForAdvanced ? { scale: 1.02 } : {}}
+                    whileTap={isEligibleForAdvanced ? { scale: 0.98 } : {}}
                   >
-                    <Trophy className="w-8 h-8 mx-auto mb-3 text-amber-400" strokeWidth={1.5} />
+                    {!isEligibleForAdvanced && (
+                      <div className="absolute top-3 right-3">
+                        <Lock className="w-4 h-4 text-zinc-500" strokeWidth={1.5} />
+                      </div>
+                    )}
+                    <Trophy className={`w-8 h-8 mx-auto mb-3 ${isEligibleForAdvanced ? "text-amber-400" : "text-zinc-600"}`} strokeWidth={1.5} />
                     <h3 className="font-medium mb-1">Experienced</h3>
-                    <p className="text-xs text-zinc-500">Seasoned debater</p>
+                    <p className="text-xs text-zinc-500">
+                      {isEligibleForAdvanced ? "Seasoned debater" : isAuthenticated ? `${minutesRemaining} min to unlock` : "Sign in to unlock"}
+                    </p>
+                    {isAuthenticated && !isEligibleForAdvanced && (
+                      <div className="mt-3 h-1 rounded-full bg-white/5 overflow-hidden">
+                        <div
+                          className="h-full bg-gradient-to-r from-amber-500 to-orange-500"
+                          style={{ width: `${unlockProgress}%` }}
+                        />
+                      </div>
+                    )}
                   </motion.button>
                 </div>
               </div>
@@ -691,6 +770,13 @@ export default function LandingPage() {
           )}
         </AnimatePresence>
       </div>
+
+      {/* Unlock Animation */}
+      <UnlockAnimation
+        open={showUnlockAnim}
+        onContinue={() => setShowUnlockAnim(false)}
+        unlockId="advanced_modes"
+      />
 
       {/* Verification Modal */}
       <AnimatePresence>

@@ -12,6 +12,8 @@ import VerifySuccessPage from "./pages/VerifySuccessPage";
 import VerifyCancelPage from "./pages/VerifyCancelPage";
 import VerifyEmailPage from "./pages/VerifyEmailPage";
 import ProfilePage from "./pages/ProfilePage";
+import HistoryPage from "./pages/HistoryPage";
+import RulesPage from "./pages/RulesPage";
 import EmailVerificationBanner from "./components/EmailVerificationBanner";
 import { Toaster } from "./components/ui/sonner";
 
@@ -33,6 +35,8 @@ function App() {
             <Route path="/verify/cancel" element={<VerifyCancelPage />} />
             <Route path="/verify-email" element={<VerifyEmailPage />} />
             <Route path="/profile/:userId" element={<ProfilePage />} />
+            <Route path="/history" element={<HistoryPage />} />
+            <Route path="/rules" element={<RulesPage />} />
           </Routes>
         </BrowserRouter>
         <Toaster position="top-center" />

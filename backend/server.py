@@ -316,6 +316,9 @@ class ResendVerificationRequest(BaseModel):
 class VerifyEmailRequest(BaseModel):
     token: str
 
+class UnlockAcknowledge(BaseModel):
+    unlock_id: str  # e.g. "advanced_modes"
+
 class UserResponse(BaseModel):
     model_config = ConfigDict(extra="ignore")
     id: str
@@ -358,7 +361,48 @@ class Report(BaseModel):
 class ReportUpdate(BaseModel):
     status: str  # pending, reviewed, resolved, dismissed
 
-# Socket.IO Events
+def compute_level(total_debate_time: int) -> int:
+    """Level system: 1 level per 10 minutes of debate time, max 100"""
+    return min(100, max(1, (total_debate_time // 600) + 1))
+
+def compute_level_progress(total_debate_time: int) -> dict:
+    """Get current level + progress to next level"""
+    level = compute_level(total_debate_time)
+    current_level_start = (level - 1) * 600
+    next_level_start = level * 600
+    progress = total_debate_time - current_level_start
+    needed = next_level_start - current_level_start
+    return {
+        "level": level,
+        "progress_seconds": progress,
+        "needed_seconds": needed,
+        "progress_pct": min(100, int((progress / needed) * 100)) if needed > 0 else 100
+    }
+
+def user_to_dict(user: dict) -> dict:
+    """Convert user doc to safe public dict with level/progress"""
+    total_time = user.get("total_debate_time", 0)
+    level_info = compute_level_progress(total_time)
+    return {
+        "id": str(user["_id"]) if "_id" in user else user.get("id"),
+        "email": user.get("email"),
+        "username": user.get("username"),
+        "is_verified": user.get("is_verified", False),
+        "email_verified": user.get("email_verified", False),
+        "role": user.get("role", "user"),
+        "total_debate_time": total_time,
+        "total_debates": user.get("total_debates", 0),
+        "reputation": user.get("reputation", 0),
+        "badges": user.get("badges", []),
+        "level": level_info["level"],
+        "level_progress_pct": level_info["progress_pct"],
+        "current_streak": user.get("current_streak", 0),
+        "longest_streak": user.get("longest_streak", 0),
+        "unlocks_shown": user.get("unlocks_shown", []),
+        "is_eligible_for_advanced": total_time >= 1800
+    }
+
+
 @sio.event
 async def connect(sid, environ):
     logger.info(f"Client connected: {sid}")
@@ -383,6 +427,8 @@ async def handle_user_disconnect(sid):
                         {"_id": ObjectId(user_id)},
                         {"$inc": {"total_debate_time": duration, "total_debates": 1}}
                     )
+                    # Update streak + log match history
+                    await update_streak_and_history(user_id, session, duration)
         del sid_to_user[sid]
     
     # Remove from spectators
@@ -418,6 +464,83 @@ async def update_spectator_count(room_id):
     count = len(spectators.get(room_id, []))
     await sio.emit('spectator_count', {'count': count, 'room_id': room_id}, room=room_id)
 
+async def update_streak_and_history(user_id: str, session: dict, duration: int):
+    """Update user's debate streak and log match history"""
+    try:
+        oid = ObjectId(user_id)
+    except Exception:
+        return
+    
+    user = await db.users.find_one({"_id": oid})
+    if not user:
+        return
+    
+    today = datetime.now(timezone.utc).date()
+    last_debate_date = user.get("last_debate_date")
+    current_streak = user.get("current_streak", 0)
+    longest_streak = user.get("longest_streak", 0)
+    
+    if last_debate_date:
+        # Parse stored date if string
+        if isinstance(last_debate_date, str):
+            last_date = datetime.fromisoformat(last_debate_date).date()
+        elif isinstance(last_debate_date, datetime):
+            last_date = last_debate_date.date()
+        else:
+            last_date = today
+        
+        days_diff = (today - last_date).days
+        if days_diff == 0:
+            pass  # Same day, keep streak
+        elif days_diff == 1:
+            current_streak += 1  # Consecutive day
+        else:
+            current_streak = 1  # Streak broken, restart
+    else:
+        current_streak = 1
+    
+    longest_streak = max(longest_streak, current_streak)
+    
+    await db.users.update_one(
+        {"_id": oid},
+        {"$set": {
+            "last_debate_date": today.isoformat(),
+            "current_streak": current_streak,
+            "longest_streak": longest_streak
+        }}
+    )
+    
+    # Log match history
+    partner_info = {}
+    room_id = session.get('room_id')
+    topic = session.get('topic', {})
+    # Try to find partner info from session
+    user_info = session.get('user_info', {})
+    partner_sid = session.get('partner_sid')
+    if partner_sid and partner_sid in active_sessions:
+        partner_info = active_sessions[partner_sid].get('user_info', {})
+    
+    await db.match_history.insert_one({
+        "user_id": user_id,
+        "room_id": room_id,
+        "partner_user_id": partner_info.get('user_id'),
+        "partner_username": partner_info.get('username'),
+        "partner_stance": partner_info.get('stance'),
+        "partner_country": partner_info.get('country'),
+        "my_stance": user_info.get('stance'),
+        "my_country": user_info.get('country'),
+        "topic": topic,
+        "duration_seconds": duration,
+        "intensity": session.get('intensity'),
+        "started_at": session.get('started_at'),
+        "ended_at": datetime.now(timezone.utc).isoformat()
+    })
+
+
+    """Update spectator count for all participants in a room"""
+    count = len(spectators.get(room_id, []))
+    await sio.emit('spectator_count', {'count': count, 'room_id': room_id}, room=room_id)
+
 @sio.event
 async def authenticate_socket(sid, data):
     """Associate socket with authenticated user"""
@@ -442,6 +565,27 @@ async def join_matchmaking(sid, data):
     if not country or not stance:
         await sio.emit('error', {'message': 'Missing country or stance'}, room=sid)
         return
+    
+    # Server-side unlock gating: Serious/Experienced require 30+ min total debate time (authenticated only)
+    UNLOCK_THRESHOLD_SECONDS = 1800  # 30 minutes
+    user_total_time = 0
+    is_eligible_for_advanced = False
+    
+    if user_id:
+        try:
+            user_doc = await db.users.find_one({"_id": ObjectId(user_id)})
+            if user_doc:
+                user_total_time = user_doc.get("total_debate_time", 0)
+                is_eligible_for_advanced = user_total_time >= UNLOCK_THRESHOLD_SECONDS
+        except Exception:
+            pass
+    
+    # Force to casual/beginner if not eligible
+    if not is_eligible_for_advanced:
+        if intensity == "serious":
+            intensity = "casual"
+        if skill == "experienced":
+            skill = "beginner"
     
     # Remove from any existing queue first
     for s in matchmaking_queues:
@@ -597,6 +741,7 @@ async def skip_partner(sid, data):
                 {"_id": ObjectId(user_id)},
                 {"$inc": {"total_debate_time": duration, "total_debates": 1}}
             )
+            await update_streak_and_history(user_id, session, duration)
     
     # Notify spectators
     if room_id in spectators:
@@ -784,7 +929,13 @@ async def register(user_data: UserRegister, response: Response):
         "total_debate_time": 0,
         "total_debates": 0,
         "reputation": 0,
-        "badges": []
+        "badges": [],
+        "level": 1,
+        "level_progress_pct": 0,
+        "current_streak": 0,
+        "longest_streak": 0,
+        "unlocks_shown": [],
+        "is_eligible_for_advanced": False
     }
 
 @fastapi_app.post("/api/auth/login")
@@ -802,18 +953,7 @@ async def login(user_data: UserLogin, response: Response):
     response.set_cookie(key="access_token", value=access_token, httponly=True, secure=False, samesite="lax", max_age=3600, path="/")
     response.set_cookie(key="refresh_token", value=refresh_token, httponly=True, secure=False, samesite="lax", max_age=604800, path="/")
     
-    return {
-        "id": user_id,
-        "email": user["email"],
-        "username": user["username"],
-        "is_verified": user.get("is_verified", False),
-        "email_verified": user.get("email_verified", False),
-        "role": user.get("role", "user"),
-        "total_debate_time": user.get("total_debate_time", 0),
-        "total_debates": user.get("total_debates", 0),
-        "reputation": user.get("reputation", 0),
-        "badges": user.get("badges", [])
-    }
+    return user_to_dict(user)
 
 @fastapi_app.post("/api/auth/verify-email")
 async def verify_email(req: VerifyEmailRequest):
@@ -884,6 +1024,13 @@ async def logout(response: Response):
 
 @fastapi_app.get("/api/auth/me")
 async def get_me(user: dict = Depends(get_current_user)):
+    # Refetch user to include level/streak/unlocks
+    try:
+        full_user = await db.users.find_one({"_id": ObjectId(user["id"])})
+        if full_user:
+            return user_to_dict(full_user)
+    except Exception:
+        pass
     return user
 
 # Verification purchase (MOCKED - kept for backwards compatibility)
@@ -1171,6 +1318,9 @@ async def get_user_profile(user_id: str):
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
     
+    total_time = user.get("total_debate_time", 0)
+    level_info = compute_level_progress(total_time)
+    
     return {
         "id": str(user["_id"]),
         "username": user.get("username"),
@@ -1179,11 +1329,15 @@ async def get_user_profile(user_id: str):
         "reputation": user.get("reputation", 0),
         "badges": user.get("badges", []),
         "total_debates": user.get("total_debates", 0),
-        "total_debate_time": user.get("total_debate_time", 0),
+        "total_debate_time": total_time,
         "total_ratings": user.get("total_ratings", 0),
         "respectful_count": user.get("respectful_count", 0),
         "good_arguments_count": user.get("good_arguments_count", 0),
         "would_debate_again_count": user.get("would_debate_again_count", 0),
+        "level": level_info["level"],
+        "level_progress_pct": level_info["progress_pct"],
+        "current_streak": user.get("current_streak", 0),
+        "longest_streak": user.get("longest_streak", 0),
         "created_at": user.get("created_at").isoformat() if user.get("created_at") else None
     }
 
@@ -1319,6 +1473,105 @@ async def get_all_users(user: dict = Depends(get_admin_user)):
         u["id"] = str(u["_id"])
         del u["_id"]
     return users
+
+# Unlocks
+@fastapi_app.post("/api/unlocks/acknowledge")
+async def acknowledge_unlock(req: UnlockAcknowledge, user: dict = Depends(get_current_user)):
+    """Mark an unlock as shown to the user"""
+    await db.users.update_one(
+        {"_id": ObjectId(user["id"])},
+        {"$addToSet": {"unlocks_shown": req.unlock_id}}
+    )
+    return {"message": "Unlock acknowledged", "unlock_id": req.unlock_id}
+
+# Match history
+@fastapi_app.get("/api/users/me/history")
+async def get_my_history(user: dict = Depends(get_current_user)):
+    """Get the current user's match history"""
+    history = await db.match_history.find(
+        {"user_id": user["id"]},
+        {"_id": 0}
+    ).sort("ended_at", -1).limit(100).to_list(100)
+    return history
+
+# Community Rules
+@fastapi_app.get("/api/rules")
+async def get_rules():
+    """Get the community rules"""
+    return [
+        {
+            "id": "respect",
+            "title": "Respect Over Victory",
+            "description": "This isn't about winning. Listen, learn, and treat the other side as a human being, not an enemy. Dismissive tone or personal attacks break the debate.",
+            "icon": "Heart"
+        },
+        {
+            "id": "no_interrupting",
+            "title": "No Talking Over Each Other",
+            "description": "Let your opponent finish. If they're mid-sentence, wait your turn. Shouting over someone isn't a rebuttal—it's a tantrum.",
+            "icon": "Mic"
+        },
+        {
+            "id": "no_hate",
+            "title": "Zero Tolerance for Hate",
+            "description": "No racism, sexism, homophobia, transphobia, antisemitism, Islamophobia, or any form of bigotry. Disagreeing with a policy is fair. Attacking a group of people for who they are is not.",
+            "icon": "ShieldAlert"
+        },
+        {
+            "id": "no_threats",
+            "title": "No Threats or Harassment",
+            "description": "No threats of violence, doxxing, or intimidation. Report and skip instead.",
+            "icon": "Shield"
+        },
+        {
+            "id": "stay_on_topic",
+            "title": "Debate The Idea, Not The Person",
+            "description": "Attack arguments, not character. \"Your argument is flawed because…\" is a debate. \"You're an idiot\" is not.",
+            "icon": "Target"
+        },
+        {
+            "id": "factual",
+            "title": "Bring Facts, Not Vibes",
+            "description": "Cite sources when you can. \"I read somewhere\" is weaker than \"According to [source]…\" Fact-Based badges reward this.",
+            "icon": "BookOpen"
+        },
+        {
+            "id": "safe_content",
+            "title": "Keep It Safe For Work",
+            "description": "No nudity, sexual content, drug use, or graphic violence on camera. Wear appropriate clothing. Remove anything offensive from your background.",
+            "icon": "Eye"
+        },
+        {
+            "id": "no_spam",
+            "title": "No Spam Or Self-Promo",
+            "description": "Don't use matches to advertise products, channels, or solicit donations. Spammers get reported and banned.",
+            "icon": "Ban"
+        },
+        {
+            "id": "age",
+            "title": "18+ Only",
+            "description": "SideSpeak is for adults. If you're under 18, please leave.",
+            "icon": "AlertTriangle"
+        },
+        {
+            "id": "report",
+            "title": "See Something, Report It",
+            "description": "Use the flag button when rules are broken. We review every report. Don't engage—report and skip.",
+            "icon": "Flag"
+        },
+        {
+            "id": "good_faith",
+            "title": "Argue In Good Faith",
+            "description": "Don't pretend to hold a view just to troll. Don't sandbag or deliberately waste someone's time. Serious mode is for serious debate.",
+            "icon": "Handshake"
+        },
+        {
+            "id": "consequences",
+            "title": "Consequences Are Real",
+            "description": "Breaking these rules leads to warnings, temporary bans, or permanent bans for repeat offenders. Verified accounts can also lose their verified status.",
+            "icon": "Gavel"
+        }
+    ]
 
 # CORS middleware
 from starlette.middleware.cors import CORSMiddleware

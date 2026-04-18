@@ -3,7 +3,8 @@ import { useParams, Link } from "react-router-dom";
 import { motion } from "framer-motion";
 import { 
   ArrowLeft, CheckCircle, Clock, MessageSquare, Award, 
-  Loader2, Heart, BookOpen, Star, Sparkles, TrendingUp, AlertCircle
+  Loader2, Heart, BookOpen, Star, Sparkles, TrendingUp, AlertCircle,
+  Flame, Zap
 } from "lucide-react";
 import axios from "axios";
 
@@ -183,12 +184,42 @@ export default function ProfilePage() {
             initial={{ opacity: 0, y: 20 }}
             animate={{ opacity: 1, y: 0 }}
             transition={{ delay: 0.1 }}
-            className="grid grid-cols-1 md:grid-cols-3 gap-4 mb-6"
+            className="grid grid-cols-2 md:grid-cols-5 gap-4 mb-6"
           >
-            <StatCard icon={MessageSquare} label="Total Debates" value={profile.total_debates || 0} color="text-blue-400" />
-            <StatCard icon={Clock} label="Time Online" value={formatTime(profile.total_debate_time || 0)} color="text-green-400" />
-            <StatCard icon={TrendingUp} label="Ratings Received" value={totalRatings} color="text-purple-400" />
+            <StatCard icon={Zap} label="Level" value={profile.level || 1} color="text-yellow-400" />
+            <StatCard icon={Flame} label="Streak" value={`${profile.current_streak || 0}d`} color="text-orange-400" />
+            <StatCard icon={MessageSquare} label="Debates" value={profile.total_debates || 0} color="text-blue-400" />
+            <StatCard icon={Clock} label="Time" value={formatTime(profile.total_debate_time || 0)} color="text-green-400" />
+            <StatCard icon={TrendingUp} label="Ratings" value={totalRatings} color="text-purple-400" />
           </motion.div>
+
+          {/* Level progress bar */}
+          {profile.level && profile.level < 100 && (
+            <motion.div
+              initial={{ opacity: 0, y: 20 }}
+              animate={{ opacity: 1, y: 0 }}
+              transition={{ delay: 0.15 }}
+              className="glass p-5 rounded-2xl mb-6 border border-white/10"
+            >
+              <div className="flex items-center justify-between mb-2">
+                <div className="flex items-center gap-2">
+                  <Zap className="w-4 h-4 text-yellow-400" strokeWidth={1.5} />
+                  <span className="text-sm text-white font-medium">Level {profile.level}</span>
+                  <span className="text-xs text-zinc-500">→ Level {(profile.level || 1) + 1}</span>
+                </div>
+                <span className="text-xs text-zinc-400">{profile.level_progress_pct || 0}%</span>
+              </div>
+              <div className="h-2 rounded-full bg-white/5 overflow-hidden">
+                <motion.div
+                  initial={{ width: 0 }}
+                  animate={{ width: `${profile.level_progress_pct || 0}%` }}
+                  transition={{ delay: 0.3, duration: 0.8, ease: "easeOut" }}
+                  className="h-full bg-gradient-to-r from-yellow-400 via-amber-400 to-orange-400"
+                />
+              </div>
+              <p className="text-xs text-zinc-500 mt-2">Earn 10 minutes of debate time to level up</p>
+            </motion.div>
+          )}
 
           {/* Badges */}
           <motion.div

@@ -244,12 +244,11 @@ export default function LandingPage() {
                   </Button>
                 )}
                 {user?.role === "admin" && (
-                  <Link to="/admin">
+                  <Link to="/admin" data-testid="admin-dashboard-nav-btn">
                     <Button
-                      variant="outline"
-                      className="border-red-500/50 bg-red-500/10 text-red-400 hover:bg-red-500/20 rounded-full"
+                      className="bg-gradient-to-r from-red-500 to-rose-600 text-white hover:from-red-400 hover:to-rose-500 rounded-full px-4 py-2 text-sm font-medium shadow-lg shadow-red-500/20 border border-red-400/30"
                     >
-                      <Shield className="w-4 h-4 mr-1" strokeWidth={1.5} />
+                      <Shield className="w-4 h-4 mr-1.5" strokeWidth={2} />
                       Admin
                     </Button>
                   </Link>

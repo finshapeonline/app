@@ -53,6 +53,10 @@ export default function ChatRoom() {
   const [showRatingDialog, setShowRatingDialog] = useState(false);
   const [ratingTarget, setRatingTarget] = useState(null); // { userId, username, roomId }
 
+  // Debate summary state
+  const [showSummary, setShowSummary] = useState(false);
+  const [summaryRoomId, setSummaryRoomId] = useState(null);
+
   const socketRef = useRef(null);
   const peerConnectionRef = useRef(null);
   const localVideoRef = useRef(null);

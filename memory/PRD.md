@@ -10,7 +10,6 @@ Anonymous random video chat platform matching opposing political views. WebRTC f
 - **Real-time**: WebRTC p2p + Socket.IO signaling
 - **AI**: Claude Sonnet 4.5 via Emergent Universal LLM Key (debate summaries)
 - **Payments**: Stripe Checkout ($5 verification)
-- **Email**: Resend (verification emails)
 
 ## Feature Summary
 
@@ -24,7 +23,6 @@ Anonymous random video chat platform matching opposing political views. WebRTC f
 - Topics (8 categories), intensity (casual/serious), skill (beginner/experienced), debate prompts, post-chat ratings, reputation (0-100), 6 auto-awarded badges
 
 ### Trust & Safety (v4)
-- Email verification via Resend (soft flow - can't rate without verified email)
 - Public profile pages (`/profile/:userId`)
 
 ### Gamification & Rules (v5)
@@ -49,12 +47,13 @@ Anonymous random video chat platform matching opposing political views. WebRTC f
 
 ## Configuration
 - Stripe: `sk_test_emergent` (test mode)
-- Resend: `re_bC9Rar9Q_3ZN27RBF9jyVWXvqK9AthDCK` (test mode - only delivers to your registered Resend email)
 - Emergent LLM Key: configured
 - Admin: `finshaw09@yahoo.com` / `admin123`
 
+## Changelog
+- **2026-04-18**: Removed email verification feature entirely (Resend integration, `EmailVerificationBanner`, `VerifyEmailPage`, `/api/auth/verify-email`, `/api/auth/resend-verification`, `email_verified` field, rating gate). Users can now rate immediately after registration.
+
 ## Next Action Items
-- **Verify a domain at resend.com/domains** so verification emails reach all users (you need to do this — I can't access your Resend dashboard)
 - TURN server for WebRTC NAT traversal (production)
 - Rate limiting on register/login/report endpoints
 - Push notifications for new reports (admin)

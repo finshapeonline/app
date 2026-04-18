@@ -4,7 +4,8 @@ import { Link, useNavigate } from "react-router-dom";
 import { 
   ArrowLeft, Shield, Users, FileText, BarChart3, 
   CheckCircle, XCircle, Clock, AlertTriangle, Loader2,
-  LogOut, Ban, AlertOctagon, MessageSquare, Eye, RotateCcw
+  LogOut, Ban, AlertOctagon, MessageSquare, Eye, RotateCcw,
+  Megaphone, Send, Info, AlertCircle
 } from "lucide-react";
 import { Button } from "../components/ui/button";
 import { Input } from "../components/ui/input";
@@ -35,6 +36,12 @@ export default function AdminDashboard() {
   const [actionForm, setActionForm] = useState({ reason: "", duration_days: 7 });
   const [submitting, setSubmitting] = useState(false);
   const [userSearch, setUserSearch] = useState("");
+  
+  // Announcement state
+  const [announceForm, setAnnounceForm] = useState({ message: "", severity: "info", expires_in_hours: 24 });
+  const [activeAnnouncement, setActiveAnnouncement] = useState(null);
+  const [broadcastMessage, setBroadcastMessage] = useState("");
+  const [announcing, setAnnouncing] = useState(false);
 
   useEffect(() => {
     if (authLoading) return;
@@ -48,14 +55,16 @@ export default function AdminDashboard() {
 
   const fetchData = async () => {
     try {
-      const [statsRes, reportsRes, usersRes] = await Promise.all([
+      const [statsRes, reportsRes, usersRes, annRes] = await Promise.all([
         axios.get(`${API}/admin/stats`),
         axios.get(`${API}/admin/reports`),
-        axios.get(`${API}/admin/users`)
+        axios.get(`${API}/admin/users`),
+        axios.get(`${API}/announcements/active`).catch(() => ({ data: null }))
       ]);
       setStats(statsRes.data);
       setReports(reportsRes.data);
       setUsers(usersRes.data);
+      setActiveAnnouncement(annRes.data);
     } catch (error) {
       console.error(error);
       if (error.response?.status === 403) {
@@ -64,6 +73,49 @@ export default function AdminDashboard() {
       }
     } finally {
       setLoading(false);
+    }
+  };
+
+  const postAnnouncement = async () => {
+    if (!announceForm.message.trim()) {
+      toast.error("Message is required");
+      return;
+    }
+    setAnnouncing(true);
+    try {
+      await axios.post(`${API}/admin/announcements`, announceForm);
+      toast.success("Announcement posted");
+      setAnnounceForm({ message: "", severity: "info", expires_in_hours: 24 });
+      fetchData();
+    } catch (error) {
+      toast.error("Failed to post announcement");
+    } finally {
+      setAnnouncing(false);
+    }
+  };
+
+  const removeAnnouncement = async () => {
+    if (!activeAnnouncement) return;
+    try {
+      await axios.delete(`${API}/admin/announcements/${activeAnnouncement.id}`);
+      toast.success("Announcement removed");
+      fetchData();
+    } catch (error) {
+      toast.error("Failed to remove");
+    }
+  };
+
+  const sendBroadcast = async () => {
+    if (!broadcastMessage.trim()) return;
+    setAnnouncing(true);
+    try {
+      await axios.post(`${API}/admin/broadcast`, { message: broadcastMessage });
+      toast.success("Broadcast sent to all users");
+      setBroadcastMessage("");
+    } catch (error) {
+      toast.error("Failed to send broadcast");
+    } finally {
+      setAnnouncing(false);
     }
   };
 
@@ -133,7 +185,8 @@ export default function AdminDashboard() {
   const tabs = [
     { id: "stats", label: "Overview", icon: BarChart3 },
     { id: "reports", label: "Reports", icon: FileText, badge: stats?.pending_reports },
-    { id: "users", label: "Users", icon: Users }
+    { id: "users", label: "Users", icon: Users },
+    { id: "announce", label: "Announce", icon: Megaphone }
   ];
 
   const filteredUsers = userSearch
@@ -345,6 +398,162 @@ export default function AdminDashboard() {
                     ))}
                   </tbody>
                 </table>
+              </div>
+            </div>
+          </motion.div>
+        )}
+
+        {activeTab === "announce" && (
+          <motion.div initial={{ opacity: 0, y: 10 }} animate={{ opacity: 1, y: 0 }} className="space-y-6">
+            {/* Current Active Announcement */}
+            {activeAnnouncement && (
+              <div className="glass p-6 rounded-2xl border border-yellow-500/30">
+                <div className="flex items-start justify-between gap-4">
+                  <div className="flex-1">
+                    <p className="text-xs text-zinc-500 uppercase tracking-wide mb-2">Currently live</p>
+                    <div className="flex items-center gap-2 mb-2">
+                      <span className={`px-2 py-1 rounded-full text-xs capitalize ${
+                        activeAnnouncement.severity === "critical" ? "bg-red-500/20 text-red-400" :
+                        activeAnnouncement.severity === "warning" ? "bg-yellow-500/20 text-yellow-400" :
+                        "bg-blue-500/20 text-blue-400"
+                      }`}>
+                        {activeAnnouncement.severity}
+                      </span>
+                      {activeAnnouncement.expires_at && (
+                        <span className="text-xs text-zinc-500">
+                          Expires {new Date(activeAnnouncement.expires_at).toLocaleString()}
+                        </span>
+                      )}
+                    </div>
+                    <p className="text-white">{activeAnnouncement.message}</p>
+                  </div>
+                  <Button
+                    data-testid="remove-announcement"
+                    onClick={removeAnnouncement}
+                    variant="outline"
+                    className="border-red-500/30 bg-red-500/10 text-red-400 hover:bg-red-500/20"
+                  >
+                    <XCircle className="w-4 h-4 mr-1" strokeWidth={1.5} />
+                    Remove
+                  </Button>
+                </div>
+              </div>
+            )}
+
+            {/* Post Announcement */}
+            <div className="glass p-6 rounded-2xl">
+              <div className="flex items-center gap-3 mb-4">
+                <div className="w-10 h-10 rounded-xl bg-blue-500/20 flex items-center justify-center">
+                  <Megaphone className="w-5 h-5 text-blue-400" strokeWidth={1.5} />
+                </div>
+                <div>
+                  <h2 className="text-lg font-medium text-white">Global Announcement</h2>
+                  <p className="text-xs text-zinc-500">Shows as a banner at the top of every user's screen</p>
+                </div>
+              </div>
+
+              <div className="space-y-4">
+                <div>
+                  <Label className="text-zinc-300 mb-2 block text-sm">Message</Label>
+                  <Textarea
+                    data-testid="announcement-message"
+                    value={announceForm.message}
+                    onChange={(e) => setAnnounceForm({ ...announceForm, message: e.target.value })}
+                    placeholder="e.g., Scheduled maintenance tonight at 10PM UTC"
+                    className="bg-white/5 border-white/10 text-white"
+                    rows={2}
+                  />
+                </div>
+
+                <div>
+                  <Label className="text-zinc-300 mb-2 block text-sm">Severity</Label>
+                  <div className="grid grid-cols-3 gap-2">
+                    {[
+                      { id: "info", label: "Info", icon: Info, color: "text-blue-400" },
+                      { id: "warning", label: "Warning", icon: AlertTriangle, color: "text-yellow-400" },
+                      { id: "critical", label: "Critical", icon: AlertCircle, color: "text-red-400" }
+                    ].map(s => {
+                      const SIcon = s.icon;
+                      return (
+                        <button
+                          key={s.id}
+                          data-testid={`severity-${s.id}`}
+                          onClick={() => setAnnounceForm({ ...announceForm, severity: s.id })}
+                          className={`flex items-center justify-center gap-2 py-3 rounded-xl border transition-all ${
+                            announceForm.severity === s.id
+                              ? "bg-white/15 border-white/40 text-white"
+                              : "glass text-zinc-400 hover:bg-white/5"
+                          }`}
+                        >
+                          <SIcon className={`w-4 h-4 ${s.color}`} strokeWidth={1.5} />
+                          {s.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div>
+                  <Label className="text-zinc-300 mb-2 block text-sm">Expires in</Label>
+                  <div className="grid grid-cols-4 gap-2">
+                    {[1, 6, 24, 168].map(h => (
+                      <button
+                        key={h}
+                        data-testid={`expires-${h}`}
+                        onClick={() => setAnnounceForm({ ...announceForm, expires_in_hours: h })}
+                        className={`py-3 rounded-xl border transition-all text-sm ${
+                          announceForm.expires_in_hours === h
+                            ? "bg-white/15 border-white/40 text-white"
+                            : "glass text-zinc-400 hover:bg-white/5"
+                        }`}
+                      >
+                        {h === 168 ? "1 week" : h === 24 ? "1 day" : `${h}h`}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <Button
+                  data-testid="post-announcement"
+                  onClick={postAnnouncement}
+                  disabled={announcing || !announceForm.message.trim()}
+                  className="w-full bg-white text-black hover:bg-zinc-200 rounded-full py-5 font-medium"
+                >
+                  <Megaphone className="w-4 h-4 mr-2" strokeWidth={1.5} />
+                  {announcing ? "Posting..." : "Post Announcement"}
+                </Button>
+              </div>
+            </div>
+
+            {/* Broadcast toast (live) */}
+            <div className="glass p-6 rounded-2xl">
+              <div className="flex items-center gap-3 mb-4">
+                <div className="w-10 h-10 rounded-xl bg-purple-500/20 flex items-center justify-center">
+                  <Send className="w-5 h-5 text-purple-400" strokeWidth={1.5} />
+                </div>
+                <div>
+                  <h2 className="text-lg font-medium text-white">Live Broadcast</h2>
+                  <p className="text-xs text-zinc-500">Pop-up toast notification sent to all online users instantly</p>
+                </div>
+              </div>
+
+              <div className="flex gap-2">
+                <Input
+                  data-testid="broadcast-message"
+                  value={broadcastMessage}
+                  onChange={(e) => setBroadcastMessage(e.target.value)}
+                  placeholder="Quick message for everyone online..."
+                  className="bg-white/5 border-white/10 text-white flex-1"
+                  onKeyDown={(e) => { if (e.key === "Enter" && broadcastMessage.trim()) sendBroadcast(); }}
+                />
+                <Button
+                  data-testid="send-broadcast"
+                  onClick={sendBroadcast}
+                  disabled={announcing || !broadcastMessage.trim()}
+                  className="bg-purple-500/30 text-purple-300 hover:bg-purple-500/50 rounded-full px-6"
+                >
+                  <Send className="w-4 h-4" strokeWidth={1.5} />
+                </Button>
               </div>
             </div>
           </motion.div>

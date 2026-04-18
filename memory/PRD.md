@@ -1,52 +1,61 @@
 # SideSpeak - Political Debate Chat Platform PRD
 
 ## Original Problem Statement
-Build a random chat platform focused on matching users based on political views. Features include live webcam/microphone functionality (WebRTC), text chat, political side selection (left=blue, right=red), automatic matching with opposing views, skip button, and anonymous fast communication. Political sides from top 5 major countries of each continent. Moderation/reporting features required. Design: Modern, minimal, Apple-like.
-
-## Extensions Added (v2 - Feb 2026)
-- Admin dashboard for reviewing reports
-- Verified accounts via $5 Stripe payment
-- Leaderboard for verified users (time online, debates count, reputation, badges)
-- Spectate mode for live debates with eyeball indicator and spectator count
-- Match preferences: match with verified-only
-- Debate topics / prompts for discussion
-
-## Extensions Added (v3 - Feb 2026)
-- **Topic selection** (8 categories: economy, immigration, healthcare, climate, technology, social, defense, rights)
-- **Intensity level** (casual or serious debate)
-- **Skill level** (beginner or experienced)
-- **Post-chat ratings**: Respectful / Good Arguments / Would Debate Again
-- **Reputation score** (0-100) computed from ratings
-- **Badges**: Calm Debater, Fact-Based, Popular, Veteran, Marathon, Early Adopter
-- **Stripe integration** (replacing mock payment) with checkout + webhook + polling
+Anonymous random video chat platform matching users by opposing political views. WebRTC for peer-to-peer video/audio, text chat, skip button. Design: Apple-like modern minimal with blue (left) / red (right) accents.
 
 ## Architecture
-- **Frontend**: React 19 + Tailwind CSS + Framer Motion
-- **Backend**: FastAPI + Socket.IO + JWT auth + bcrypt
+- **Frontend**: React 19 + Tailwind + Framer Motion
+- **Backend**: FastAPI + Socket.IO + JWT (bcrypt, httpOnly cookies)
 - **Database**: MongoDB
-- **Real-time**: WebRTC (peer-to-peer) + Socket.IO (signaling, matchmaking, spectating)
-- **Payments**: Stripe Checkout (via emergentintegrations library)
+- **Real-time**: WebRTC peer-to-peer + Socket.IO signaling
+- **Payments**: Stripe Checkout (emergentintegrations)
+- **Email**: Resend
 
-## What's Been Implemented
-- Complete landing → continent → country → stance → topics → intensity/skill flow
-- WebRTC video/audio with controls (mute, camera, skip, report, chat)
-- Socket.IO matchmaking with scoring (intensity + skill + topic overlap)
-- Spectate mode with live debate list and live chat view
-- Leaderboard with reputation, badges, debates, and time online
+## Features Implemented
+
+### Core (v1)
+- Continent → Country → Stance → Chat flow
+- WebRTC video/audio, text chat, skip, report, mute, camera toggle
+- Matchmaking that pairs opposite stances
+- Modern Apple-style UI with red/blue theme
+
+### Accounts + Payments (v2)
+- Email/password JWT auth with httpOnly cookies
+- $5 Stripe Checkout for "Verified" badge (idempotent with webhook + polling)
+- Leaderboard (verified users only)
+- Spectate mode with spectator count indicator (eyeball on webcam)
 - Admin dashboard (stats, reports, users)
-- Email/password auth with JWT in httpOnly cookies
-- Stripe payment for $5 verification with success/cancel pages + status polling
-- Post-chat rating dialog (only for authenticated users rating other authenticated users)
-- Auto-computed reputation (avg of 3 rating percentages) and badges
 
-## Next Tasks
-- TURN server for production WebRTC NAT traversal
-- Real-time notification of new badge unlocks
-- User profile page (public view with badges & stats)
-- Email verification
-- Rate limiting
+### Matchmaking Quality (v3)
+- Topic categories (8): Economy, Immigration, Healthcare, Climate, Technology, Social, Defense, Rights
+- Intensity: Casual / Serious debate
+- Skill level: Beginner / Experienced
+- Scored matching (intensity + skill + topic overlap)
+- Debate topic prompts injected into chat banner
+- Post-chat rating (Respectful / Good Arguments / Would Debate Again)
+- Reputation score (0-100) + 6 auto-awarded badges
 
-## Notes
-- Stripe is using test key `sk_test_emergent`
-- Admin credentials: admin@sidespeak.com / admin123
-- Anonymous users can still use the platform; ratings only exist between authenticated users
+### Trust & Safety (v4 — latest)
+- **Email verification via Resend** (soft flow: can debate immediately, can't rate without verified email)
+- Verification token with 24h expiry, single-use
+- Resend verification endpoint
+- Email banner prompt on unverified accounts
+- **Public profile page** (`/profile/:userId`) with reputation ring, badges grid, stats cards, rating breakdown bars
+- Leaderboard rows + partner name in chat link to profile pages
+
+## Configuration
+- Stripe: `sk_test_emergent` (test key, mock success via Stripe test cards)
+- Resend: `re_bC9Rar9Q_3ZN27RBF9jyVWXvqK9AthDCK` (test mode → emails only go to registered Resend account email)
+- Sender: `onboarding@resend.dev`
+- Admin: admin@sidespeak.com / admin123
+
+## Test Coverage
+- Backend: 51/51 tests passed (100%)
+- Frontend: all core flows verified via screenshots and manual testing
+
+## Next Action Items
+- Add TURN server for production (NAT traversal)
+- Verify a domain on resend.com for production (so emails reach all users, not just Resend account holder)
+- Add rate limiting on registration/login/rating endpoints
+- Add notification when a new badge is unlocked
+- Optional: show badges inline next to username in chat (currently only verified checkmark)

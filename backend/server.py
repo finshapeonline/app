@@ -1,15 +1,21 @@
 import socketio
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request, Response, Depends
 from dotenv import load_dotenv
 from motor.motor_asyncio import AsyncIOMotorClient
+from bson import ObjectId
 import os
 import logging
 from pathlib import Path
-from pydantic import BaseModel, Field, ConfigDict
+from pydantic import BaseModel, Field, ConfigDict, EmailStr
 from typing import List, Optional, Dict
 import uuid
-from datetime import datetime, timezone
-import asyncio
+from datetime import datetime, timezone, timedelta
+import bcrypt
+import jwt
+import secrets
+from emergentintegrations.payments.stripe.checkout import (
+    StripeCheckout, CheckoutSessionResponse, CheckoutStatusResponse, CheckoutSessionRequest
+)
 
 ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / '.env')
@@ -26,22 +32,139 @@ mongo_url = os.environ['MONGO_URL']
 client = AsyncIOMotorClient(mongo_url)
 db = client[os.environ['DB_NAME']]
 
+# JWT Configuration
+JWT_ALGORITHM = "HS256"
+
+def get_jwt_secret() -> str:
+    return os.environ.get("JWT_SECRET", "default-secret-change-in-production-" + secrets.token_hex(32))
+
+# Password helpers
+def hash_password(password: str) -> str:
+    salt = bcrypt.gensalt()
+    hashed = bcrypt.hashpw(password.encode("utf-8"), salt)
+    return hashed.decode("utf-8")
+
+def verify_password(plain_password: str, hashed_password: str) -> bool:
+    return bcrypt.checkpw(plain_password.encode("utf-8"), hashed_password.encode("utf-8"))
+
+# JWT helpers
+def create_access_token(user_id: str, email: str) -> str:
+    payload = {
+        "sub": user_id,
+        "email": email,
+        "exp": datetime.now(timezone.utc) + timedelta(minutes=60),
+        "type": "access"
+    }
+    return jwt.encode(payload, get_jwt_secret(), algorithm=JWT_ALGORITHM)
+
+def create_refresh_token(user_id: str) -> str:
+    payload = {
+        "sub": user_id,
+        "exp": datetime.now(timezone.utc) + timedelta(days=7),
+        "type": "refresh"
+    }
+    return jwt.encode(payload, get_jwt_secret(), algorithm=JWT_ALGORITHM)
+
+# Auth dependency
+async def get_current_user(request: Request) -> dict:
+    token = request.cookies.get("access_token")
+    if not token:
+        auth_header = request.headers.get("Authorization", "")
+        if auth_header.startswith("Bearer "):
+            token = auth_header[7:]
+    if not token:
+        raise HTTPException(status_code=401, detail="Not authenticated")
+    try:
+        payload = jwt.decode(token, get_jwt_secret(), algorithms=[JWT_ALGORITHM])
+        if payload.get("type") != "access":
+            raise HTTPException(status_code=401, detail="Invalid token type")
+        user = await db.users.find_one({"_id": ObjectId(payload["sub"])})
+        if not user:
+            raise HTTPException(status_code=401, detail="User not found")
+        user["id"] = str(user["_id"])
+        del user["_id"]
+        user.pop("password_hash", None)
+        return user
+    except jwt.ExpiredSignatureError:
+        raise HTTPException(status_code=401, detail="Token expired")
+    except jwt.InvalidTokenError:
+        raise HTTPException(status_code=401, detail="Invalid token")
+
+async def get_current_user_optional(request: Request) -> Optional[dict]:
+    try:
+        return await get_current_user(request)
+    except HTTPException:
+        return None
+
+async def get_admin_user(request: Request) -> dict:
+    user = await get_current_user(request)
+    if user.get("role") != "admin":
+        raise HTTPException(status_code=403, detail="Admin access required")
+    return user
+
 # Socket.IO server
 sio = socketio.AsyncServer(async_mode='asgi', cors_allowed_origins='*')
 fastapi_app = FastAPI()
 
-# Matchmaking queues - store users waiting to be matched
-# Key: political_stance (left/right), Value: list of {sid, country, stance}
-matchmaking_queues: Dict[str, List[dict]] = {
-    "left": [],
-    "right": []
-}
+# Matchmaking queues
+matchmaking_queues: Dict[str, List[dict]] = {"left": [], "right": []}
 
 # Active sessions - track who is connected to whom
-# Key: sid, Value: {partner_sid, room_id, user_info}
 active_sessions: Dict[str, dict] = {}
 
-# Political views data by continent and country
+# Spectators tracking - room_id -> list of spectator sids
+spectators: Dict[str, List[str]] = {}
+
+# User SID to user_id mapping for verified users
+sid_to_user: Dict[str, str] = {}
+
+# Topic categories
+TOPIC_CATEGORIES = [
+    {"id": "economy", "name": "Economy", "icon": "TrendingUp"},
+    {"id": "immigration", "name": "Immigration", "icon": "Globe"},
+    {"id": "healthcare", "name": "Healthcare", "icon": "Heart"},
+    {"id": "climate", "name": "Climate", "icon": "Leaf"},
+    {"id": "technology", "name": "Technology", "icon": "Cpu"},
+    {"id": "social", "name": "Social Issues", "icon": "Users"},
+    {"id": "defense", "name": "Defense", "icon": "Shield"},
+    {"id": "rights", "name": "Rights", "icon": "Scale"},
+]
+
+# Debate topics (prompts tied to categories)
+DEBATE_TOPICS = [
+    {"id": "climate", "topic": "Should governments prioritize economic growth over climate action?", "category": "climate"},
+    {"id": "immigration", "topic": "Should borders be more open or more restricted?", "category": "immigration"},
+    {"id": "healthcare", "topic": "Should healthcare be a universal right provided by the government?", "category": "healthcare"},
+    {"id": "education", "topic": "Should college education be free for all citizens?", "category": "social"},
+    {"id": "taxes", "topic": "Should the wealthy pay significantly higher taxes?", "category": "economy"},
+    {"id": "guns", "topic": "Should there be stricter gun control laws?", "category": "rights"},
+    {"id": "abortion", "topic": "Should abortion access be protected as a right?", "category": "social"},
+    {"id": "drugs", "topic": "Should all drugs be decriminalized?", "category": "social"},
+    {"id": "death_penalty", "topic": "Should the death penalty be abolished?", "category": "rights"},
+    {"id": "ai", "topic": "Should AI development be heavily regulated by governments?", "category": "technology"},
+    {"id": "minimum_wage", "topic": "Should the minimum wage be significantly increased?", "category": "economy"},
+    {"id": "military", "topic": "Should military spending be reduced in favor of social programs?", "category": "defense"},
+    {"id": "religion", "topic": "Should religion play a role in government policy?", "category": "social"},
+    {"id": "censorship", "topic": "Should social media platforms have the right to censor content?", "category": "rights"},
+    {"id": "privacy", "topic": "Should governments have access to encrypted communications for security?", "category": "rights"},
+    {"id": "trade", "topic": "Should free trade be prioritized over domestic manufacturing?", "category": "economy"},
+    {"id": "border", "topic": "How should illegal immigration be handled?", "category": "immigration"},
+    {"id": "vaccines", "topic": "Should vaccines be mandatory for public employment?", "category": "healthcare"},
+    {"id": "renewable", "topic": "Should fossil fuel subsidies be eliminated?", "category": "climate"},
+    {"id": "social_media", "topic": "Should big tech platforms be broken up?", "category": "technology"},
+]
+
+# Badge definitions
+BADGE_DEFINITIONS = [
+    {"id": "calm_debater", "name": "Calm Debater", "description": "90%+ respectful rating over 10+ debates", "icon": "Heart"},
+    {"id": "fact_based", "name": "Fact-Based", "description": "90%+ good arguments over 10+ debates", "icon": "BookOpen"},
+    {"id": "popular", "name": "Popular", "description": "90%+ would-debate-again over 10+ debates", "icon": "Star"},
+    {"id": "veteran", "name": "Veteran", "description": "50+ debates completed", "icon": "Award"},
+    {"id": "marathon", "name": "Marathon", "description": "10+ hours total debate time", "icon": "Clock"},
+    {"id": "early_adopter", "name": "Early Adopter", "description": "One of the first 100 verified users", "icon": "Sparkles"},
+]
+
+# Political data
 POLITICAL_DATA = {
     "africa": {
         "name": "Africa",
@@ -106,6 +229,39 @@ POLITICAL_DATA = {
 }
 
 # Pydantic Models
+class UserRegister(BaseModel):
+    email: EmailStr
+    password: str
+    username: str
+
+class UserLogin(BaseModel):
+    email: EmailStr
+    password: str
+
+class UserResponse(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    id: str
+    email: str
+    username: str
+    is_verified: bool = False
+    role: str = "user"
+    total_debate_time: int = 0
+    total_debates: int = 0
+    created_at: Optional[datetime] = None
+
+class VerificationPurchase(BaseModel):
+    payment_confirmed: bool = True  # Mock payment (legacy)
+
+class CheckoutRequest(BaseModel):
+    origin_url: str
+
+class RatingSubmit(BaseModel):
+    rated_user_id: str
+    room_id: str
+    respectful: bool = False
+    good_arguments: bool = False
+    would_debate_again: bool = False
+
 class ReportCreate(BaseModel):
     reported_session_id: str
     reason: str
@@ -119,12 +275,10 @@ class Report(BaseModel):
     reason: str
     details: Optional[str] = None
     timestamp: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    status: str = "pending"
 
-class ChatMessage(BaseModel):
-    room_id: str
-    sender_sid: str
-    message: str
-    timestamp: str
+class ReportUpdate(BaseModel):
+    status: str  # pending, reviewed, resolved, dismissed
 
 # Socket.IO Events
 @sio.event
@@ -138,6 +292,27 @@ async def disconnect(sid):
     await handle_user_disconnect(sid)
 
 async def handle_user_disconnect(sid):
+    # Update user stats if verified
+    if sid in sid_to_user:
+        user_id = sid_to_user[sid]
+        if sid in active_sessions:
+            session = active_sessions[sid]
+            start_time = session.get('started_at')
+            if start_time:
+                duration = (datetime.now(timezone.utc) - datetime.fromisoformat(start_time)).seconds
+                if duration >= 60:  # Minimum 1 minute to count
+                    await db.users.update_one(
+                        {"_id": ObjectId(user_id)},
+                        {"$inc": {"total_debate_time": duration, "total_debates": 1}}
+                    )
+        del sid_to_user[sid]
+    
+    # Remove from spectators
+    for room_id in list(spectators.keys()):
+        if sid in spectators[room_id]:
+            spectators[room_id].remove(sid)
+            await update_spectator_count(room_id)
+    
     # Remove from matchmaking queues
     for stance in matchmaking_queues:
         matchmaking_queues[stance] = [u for u in matchmaking_queues[stance] if u['sid'] != sid]
@@ -149,17 +324,42 @@ async def handle_user_disconnect(sid):
         room_id = session.get('room_id')
         
         if partner_sid and partner_sid in active_sessions:
-            # Notify partner that user disconnected
             await sio.emit('partner_disconnected', {'room_id': room_id}, room=partner_sid)
             del active_sessions[partner_sid]
         
+        # Clear spectators for this room
+        if room_id in spectators:
+            for spec_sid in spectators[room_id]:
+                await sio.emit('debate_ended', {'room_id': room_id}, room=spec_sid)
+            del spectators[room_id]
+        
         del active_sessions[sid]
+
+async def update_spectator_count(room_id):
+    """Update spectator count for all participants in a room"""
+    count = len(spectators.get(room_id, []))
+    await sio.emit('spectator_count', {'count': count, 'room_id': room_id}, room=room_id)
+
+@sio.event
+async def authenticate_socket(sid, data):
+    """Associate socket with authenticated user"""
+    user_id = data.get('user_id')
+    if user_id:
+        sid_to_user[sid] = user_id
+        logger.info(f"Socket {sid} authenticated as user {user_id}")
 
 @sio.event
 async def join_matchmaking(sid, data):
     """User joins the matchmaking queue"""
     country = data.get('country')
-    stance = data.get('stance')  # 'left' or 'right'
+    stance = data.get('stance')
+    verified_only = data.get('verified_only', False)
+    user_id = data.get('user_id')
+    username = data.get('username')
+    is_verified = data.get('is_verified', False)
+    topics = data.get('topics', [])  # List of topic category IDs
+    intensity = data.get('intensity', 'casual')  # casual or serious
+    skill = data.get('skill', 'beginner')  # beginner or experienced
     
     if not country or not stance:
         await sio.emit('error', {'message': 'Missing country or stance'}, room=sid)
@@ -173,51 +373,120 @@ async def join_matchmaking(sid, data):
         'sid': sid,
         'country': country,
         'stance': stance,
+        'verified_only': verified_only,
+        'user_id': user_id,
+        'username': username,
+        'is_verified': is_verified,
+        'topics': topics,
+        'intensity': intensity,
+        'skill': skill,
         'joined_at': datetime.now(timezone.utc).isoformat()
     }
     
-    # Look for an opponent (opposite stance)
     opposite_stance = 'right' if stance == 'left' else 'left'
     
-    if matchmaking_queues[opposite_stance]:
-        # Found a match!
-        partner = matchmaking_queues[opposite_stance].pop(0)
+    # Find a match - prefer exact match on intensity/skill/topics
+    match_found = False
+    best_match_idx = -1
+    best_match_score = -1
+    
+    for i, partner in enumerate(matchmaking_queues[opposite_stance]):
+        # Check verified_only preference
+        if verified_only and not partner.get('is_verified'):
+            continue
+        if partner.get('verified_only') and not is_verified:
+            continue
+        
+        # Calculate match score
+        score = 0
+        if partner.get('intensity') == intensity:
+            score += 10
+        if partner.get('skill') == skill:
+            score += 5
+        # Topic overlap
+        partner_topics = set(partner.get('topics', []))
+        my_topics = set(topics)
+        if partner_topics and my_topics:
+            overlap = len(partner_topics & my_topics)
+            score += overlap * 3
+        elif not partner_topics and not my_topics:
+            score += 2  # Both have no preference
+        
+        if score > best_match_score:
+            best_match_score = score
+            best_match_idx = i
+    
+    # If any valid partner exists, match them (score-based preference)
+    if best_match_idx >= 0:
+        partner = matchmaking_queues[opposite_stance].pop(best_match_idx)
         room_id = str(uuid.uuid4())
         
-        # Create session for both users
+        # Select a debate topic based on shared preferences
+        import random
+        shared_topics = set(topics) & set(partner.get('topics', []))
+        if shared_topics:
+            # Pick from shared topic categories
+            relevant_topics = [t for t in DEBATE_TOPICS if t['category'] in shared_topics]
+            topic = random.choice(relevant_topics) if relevant_topics else random.choice(DEBATE_TOPICS)
+        elif topics:
+            relevant_topics = [t for t in DEBATE_TOPICS if t['category'] in topics]
+            topic = random.choice(relevant_topics) if relevant_topics else random.choice(DEBATE_TOPICS)
+        else:
+            topic = random.choice(DEBATE_TOPICS)
+        
+        now = datetime.now(timezone.utc).isoformat()
         active_sessions[sid] = {
             'partner_sid': partner['sid'],
             'room_id': room_id,
-            'user_info': user_info
+            'user_info': user_info,
+            'started_at': now,
+            'topic': topic,
+            'intensity': intensity
         }
         active_sessions[partner['sid']] = {
             'partner_sid': sid,
             'room_id': room_id,
-            'user_info': partner
+            'user_info': partner,
+            'started_at': now,
+            'topic': topic,
+            'intensity': partner.get('intensity', 'casual')
         }
         
-        # Join both to the room
+        spectators[room_id] = []
+        
         await sio.enter_room(sid, room_id)
         await sio.enter_room(partner['sid'], room_id)
         
-        # Notify both users of the match
         await sio.emit('match_found', {
             'room_id': room_id,
             'partner_stance': partner['stance'],
             'partner_country': partner['country'],
-            'is_initiator': True  # This user will create the WebRTC offer
+            'partner_username': partner.get('username'),
+            'partner_user_id': partner.get('user_id'),
+            'partner_is_verified': partner.get('is_verified', False),
+            'partner_intensity': partner.get('intensity'),
+            'partner_skill': partner.get('skill'),
+            'is_initiator': True,
+            'topic': topic
         }, room=sid)
         
         await sio.emit('match_found', {
             'room_id': room_id,
             'partner_stance': user_info['stance'],
             'partner_country': user_info['country'],
-            'is_initiator': False  # This user will answer the WebRTC offer
+            'partner_username': user_info.get('username'),
+            'partner_user_id': user_info.get('user_id'),
+            'partner_is_verified': user_info.get('is_verified', False),
+            'partner_intensity': user_info.get('intensity'),
+            'partner_skill': user_info.get('skill'),
+            'is_initiator': False,
+            'topic': topic
         }, room=partner['sid'])
         
-        logger.info(f"Match created: {sid} ({stance}) <-> {partner['sid']} ({opposite_stance})")
-    else:
-        # No match available, add to queue
+        logger.info(f"Match: {sid} ({stance}/{intensity}) <-> {partner['sid']} (score={best_match_score})")
+        match_found = True
+    
+    if not match_found:
         matchmaking_queues[stance].append(user_info)
         await sio.emit('waiting_for_match', {'position': len(matchmaking_queues[stance])}, room=sid)
         logger.info(f"User {sid} ({stance}) added to queue")
@@ -239,6 +508,23 @@ async def skip_partner(sid, data):
     partner_sid = session.get('partner_sid')
     room_id = session.get('room_id')
     user_info = session.get('user_info')
+    start_time = session.get('started_at')
+    
+    # Update stats if verified user
+    if sid in sid_to_user and start_time:
+        user_id = sid_to_user[sid]
+        duration = (datetime.now(timezone.utc) - datetime.fromisoformat(start_time)).seconds
+        if duration >= 60:
+            await db.users.update_one(
+                {"_id": ObjectId(user_id)},
+                {"$inc": {"total_debate_time": duration, "total_debates": 1}}
+            )
+    
+    # Notify spectators
+    if room_id in spectators:
+        for spec_sid in spectators[room_id]:
+            await sio.emit('debate_ended', {'room_id': room_id}, room=spec_sid)
+        del spectators[room_id]
     
     # Notify partner they were skipped
     if partner_sid:
@@ -247,21 +533,64 @@ async def skip_partner(sid, data):
             del active_sessions[partner_sid]
         await sio.leave_room(partner_sid, room_id)
     
-    # Clean up current session
     del active_sessions[sid]
     await sio.leave_room(sid, room_id)
     
-    # Re-join matchmaking with same info
     if user_info:
         await join_matchmaking(sid, {
             'country': user_info['country'],
-            'stance': user_info['stance']
+            'stance': user_info['stance'],
+            'verified_only': user_info.get('verified_only', False),
+            'user_id': user_info.get('user_id'),
+            'username': user_info.get('username'),
+            'is_verified': user_info.get('is_verified', False),
+            'topics': user_info.get('topics', []),
+            'intensity': user_info.get('intensity', 'casual'),
+            'skill': user_info.get('skill', 'beginner')
         })
+
+# Spectator events
+@sio.event
+async def join_spectate(sid, data):
+    """Join as spectator to watch a live debate"""
+    room_id = data.get('room_id')
+    if not room_id or room_id not in spectators:
+        await sio.emit('error', {'message': 'Debate not found or ended'}, room=sid)
+        return
+    
+    spectators[room_id].append(sid)
+    await sio.enter_room(sid, f"spectate_{room_id}")
+    
+    # Get debate info
+    debate_info = None
+    for s, session in active_sessions.items():
+        if session.get('room_id') == room_id:
+            debate_info = {
+                'room_id': room_id,
+                'topic': session.get('topic'),
+                'user1_stance': session.get('user_info', {}).get('stance'),
+                'user1_country': session.get('user_info', {}).get('country'),
+                'user1_username': session.get('user_info', {}).get('username'),
+                'user1_is_verified': session.get('user_info', {}).get('is_verified', False)
+            }
+            break
+    
+    await sio.emit('spectate_joined', {'room_id': room_id, 'debate_info': debate_info}, room=sid)
+    await update_spectator_count(room_id)
+    logger.info(f"Spectator {sid} joined room {room_id}")
+
+@sio.event
+async def leave_spectate(sid, data):
+    """Leave spectating a debate"""
+    room_id = data.get('room_id')
+    if room_id and room_id in spectators and sid in spectators[room_id]:
+        spectators[room_id].remove(sid)
+        await sio.leave_room(sid, f"spectate_{room_id}")
+        await update_spectator_count(room_id)
 
 # WebRTC Signaling Events
 @sio.event
 async def webrtc_offer(sid, data):
-    """Forward WebRTC offer to partner"""
     if sid in active_sessions:
         partner_sid = active_sessions[sid].get('partner_sid')
         if partner_sid:
@@ -272,7 +601,6 @@ async def webrtc_offer(sid, data):
 
 @sio.event
 async def webrtc_answer(sid, data):
-    """Forward WebRTC answer to partner"""
     if sid in active_sessions:
         partner_sid = active_sessions[sid].get('partner_sid')
         if partner_sid:
@@ -283,7 +611,6 @@ async def webrtc_answer(sid, data):
 
 @sio.event
 async def webrtc_ice_candidate(sid, data):
-    """Forward ICE candidate to partner"""
     if sid in active_sessions:
         partner_sid = active_sessions[sid].get('partner_sid')
         if partner_sid:
@@ -295,7 +622,6 @@ async def webrtc_ice_candidate(sid, data):
 # Chat Events
 @sio.event
 async def send_chat_message(sid, data):
-    """Send a chat message to the room"""
     if sid not in active_sessions:
         return
     
@@ -312,35 +638,454 @@ async def send_chat_message(sid, data):
         'room_id': room_id
     }
     
-    # Broadcast to room (including sender for confirmation)
     await sio.emit('chat_message', chat_data, room=room_id)
+    # Also send to spectators
+    if room_id in spectators:
+        await sio.emit('chat_message', chat_data, room=f"spectate_{room_id}")
 
 # REST API Endpoints
 @fastapi_app.get("/api/")
 async def root():
     return {"message": "SideSpeak API - Political Debate Chat Platform"}
 
+# Auth Endpoints
+@fastapi_app.post("/api/auth/register")
+async def register(user_data: UserRegister, response: Response):
+    email = user_data.email.lower()
+    existing = await db.users.find_one({"email": email})
+    if existing:
+        raise HTTPException(status_code=400, detail="Email already registered")
+    
+    # Check username uniqueness
+    existing_username = await db.users.find_one({"username": user_data.username})
+    if existing_username:
+        raise HTTPException(status_code=400, detail="Username already taken")
+    
+    user_doc = {
+        "email": email,
+        "username": user_data.username,
+        "password_hash": hash_password(user_data.password),
+        "is_verified": False,
+        "role": "user",
+        "total_debate_time": 0,
+        "total_debates": 0,
+        "created_at": datetime.now(timezone.utc)
+    }
+    
+    result = await db.users.insert_one(user_doc)
+    user_id = str(result.inserted_id)
+    
+    access_token = create_access_token(user_id, email)
+    refresh_token = create_refresh_token(user_id)
+    
+    response.set_cookie(key="access_token", value=access_token, httponly=True, secure=False, samesite="lax", max_age=3600, path="/")
+    response.set_cookie(key="refresh_token", value=refresh_token, httponly=True, secure=False, samesite="lax", max_age=604800, path="/")
+    
+    return {
+        "id": user_id,
+        "email": email,
+        "username": user_data.username,
+        "is_verified": False,
+        "role": "user",
+        "total_debate_time": 0,
+        "total_debates": 0
+    }
+
+@fastapi_app.post("/api/auth/login")
+async def login(user_data: UserLogin, response: Response):
+    email = user_data.email.lower()
+    user = await db.users.find_one({"email": email})
+    
+    if not user or not verify_password(user_data.password, user["password_hash"]):
+        raise HTTPException(status_code=401, detail="Invalid email or password")
+    
+    user_id = str(user["_id"])
+    access_token = create_access_token(user_id, email)
+    refresh_token = create_refresh_token(user_id)
+    
+    response.set_cookie(key="access_token", value=access_token, httponly=True, secure=False, samesite="lax", max_age=3600, path="/")
+    response.set_cookie(key="refresh_token", value=refresh_token, httponly=True, secure=False, samesite="lax", max_age=604800, path="/")
+    
+    return {
+        "id": user_id,
+        "email": user["email"],
+        "username": user["username"],
+        "is_verified": user.get("is_verified", False),
+        "role": user.get("role", "user"),
+        "total_debate_time": user.get("total_debate_time", 0),
+        "total_debates": user.get("total_debates", 0),
+        "reputation": user.get("reputation", 0),
+        "badges": user.get("badges", [])
+    }
+
+@fastapi_app.post("/api/auth/logout")
+async def logout(response: Response):
+    response.delete_cookie("access_token", path="/")
+    response.delete_cookie("refresh_token", path="/")
+    return {"message": "Logged out"}
+
+@fastapi_app.get("/api/auth/me")
+async def get_me(user: dict = Depends(get_current_user)):
+    return user
+
+# Verification purchase (MOCKED - kept for backwards compatibility)
+@fastapi_app.post("/api/verification/purchase")
+async def purchase_verification(purchase: VerificationPurchase, user: dict = Depends(get_current_user)):
+    """Mock payment for $5 verification - DEPRECATED, use Stripe checkout instead"""
+    if user.get("is_verified"):
+        raise HTTPException(status_code=400, detail="Already verified")
+    
+    if not purchase.payment_confirmed:
+        raise HTTPException(status_code=400, detail="Payment not confirmed")
+    
+    await db.users.update_one(
+        {"_id": ObjectId(user["id"])},
+        {"$set": {"is_verified": True, "verified_at": datetime.now(timezone.utc)}}
+    )
+    
+    return {"message": "Verification successful!", "is_verified": True}
+
+# Stripe verification checkout
+VERIFICATION_PRICE = 5.00  # Fixed price - NEVER accept from frontend
+
+@fastapi_app.post("/api/payments/checkout/session")
+async def create_checkout_session(request_data: CheckoutRequest, http_request: Request, user: dict = Depends(get_current_user)):
+    """Create Stripe checkout session for $5 verification"""
+    if user.get("is_verified"):
+        raise HTTPException(status_code=400, detail="Already verified")
+    
+    api_key = os.environ.get("STRIPE_API_KEY")
+    if not api_key:
+        raise HTTPException(status_code=500, detail="Payment system not configured")
+    
+    host_url = str(http_request.base_url)
+    webhook_url = f"{host_url}api/webhook/stripe"
+    stripe_checkout = StripeCheckout(api_key=api_key, webhook_url=webhook_url)
+    
+    origin = request_data.origin_url.rstrip('/')
+    success_url = f"{origin}/verify/success?session_id={{CHECKOUT_SESSION_ID}}"
+    cancel_url = f"{origin}/verify/cancel"
+    
+    metadata = {
+        "user_id": user["id"],
+        "email": user["email"],
+        "purpose": "verification"
+    }
+    
+    checkout_request = CheckoutSessionRequest(
+        amount=VERIFICATION_PRICE,
+        currency="usd",
+        success_url=success_url,
+        cancel_url=cancel_url,
+        metadata=metadata
+    )
+    
+    session = await stripe_checkout.create_checkout_session(checkout_request)
+    
+    # Store transaction
+    await db.payment_transactions.insert_one({
+        "session_id": session.session_id,
+        "user_id": user["id"],
+        "email": user["email"],
+        "amount": VERIFICATION_PRICE,
+        "currency": "usd",
+        "payment_status": "initiated",
+        "status": "pending",
+        "metadata": metadata,
+        "created_at": datetime.now(timezone.utc).isoformat()
+    })
+    
+    return {"url": session.url, "session_id": session.session_id}
+
+@fastapi_app.get("/api/payments/checkout/status/{session_id}")
+async def get_checkout_status(session_id: str, http_request: Request):
+    """Check payment status and grant verification if paid"""
+    api_key = os.environ.get("STRIPE_API_KEY")
+    if not api_key:
+        raise HTTPException(status_code=500, detail="Payment system not configured")
+    
+    host_url = str(http_request.base_url)
+    webhook_url = f"{host_url}api/webhook/stripe"
+    stripe_checkout = StripeCheckout(api_key=api_key, webhook_url=webhook_url)
+    
+    status_response: CheckoutStatusResponse = await stripe_checkout.get_checkout_status(session_id)
+    
+    # Find transaction
+    transaction = await db.payment_transactions.find_one({"session_id": session_id})
+    if not transaction:
+        raise HTTPException(status_code=404, detail="Transaction not found")
+    
+    # Update transaction status
+    await db.payment_transactions.update_one(
+        {"session_id": session_id},
+        {"$set": {
+            "payment_status": status_response.payment_status,
+            "status": status_response.status,
+            "updated_at": datetime.now(timezone.utc).isoformat()
+        }}
+    )
+    
+    # Grant verification ONLY if paid and not already granted (prevent duplicate grants)
+    if status_response.payment_status == "paid" and transaction.get("verification_granted") != True:
+        user_id = transaction.get("user_id")
+        if user_id:
+            await db.users.update_one(
+                {"_id": ObjectId(user_id)},
+                {"$set": {"is_verified": True, "verified_at": datetime.now(timezone.utc)}}
+            )
+            await db.payment_transactions.update_one(
+                {"session_id": session_id},
+                {"$set": {"verification_granted": True}}
+            )
+    
+    return {
+        "status": status_response.status,
+        "payment_status": status_response.payment_status,
+        "amount_total": status_response.amount_total,
+        "currency": status_response.currency
+    }
+
+@fastapi_app.post("/api/webhook/stripe")
+async def stripe_webhook(request: Request):
+    """Handle Stripe webhook events"""
+    api_key = os.environ.get("STRIPE_API_KEY")
+    if not api_key:
+        raise HTTPException(status_code=500, detail="Payment system not configured")
+    
+    host_url = str(request.base_url)
+    webhook_url = f"{host_url}api/webhook/stripe"
+    stripe_checkout = StripeCheckout(api_key=api_key, webhook_url=webhook_url)
+    
+    body = await request.body()
+    signature = request.headers.get("Stripe-Signature", "")
+    
+    try:
+        webhook_response = await stripe_checkout.handle_webhook(body, signature)
+        
+        if webhook_response.payment_status == "paid":
+            # Grant verification via webhook as well
+            transaction = await db.payment_transactions.find_one({"session_id": webhook_response.session_id})
+            if transaction and transaction.get("verification_granted") != True:
+                user_id = transaction.get("user_id")
+                if user_id:
+                    await db.users.update_one(
+                        {"_id": ObjectId(user_id)},
+                        {"$set": {"is_verified": True, "verified_at": datetime.now(timezone.utc)}}
+                    )
+                    await db.payment_transactions.update_one(
+                        {"session_id": webhook_response.session_id},
+                        {"$set": {
+                            "verification_granted": True,
+                            "payment_status": webhook_response.payment_status
+                        }}
+                    )
+        
+        return {"received": True}
+    except Exception as e:
+        logger.error(f"Webhook error: {e}")
+        return {"received": False, "error": str(e)}
+
+# Ratings
+@fastapi_app.post("/api/ratings")
+async def submit_rating(rating: RatingSubmit, user: dict = Depends(get_current_user)):
+    """Submit a post-debate rating for another user"""
+    if rating.rated_user_id == user["id"]:
+        raise HTTPException(status_code=400, detail="Cannot rate yourself")
+    
+    # Check if already rated for this room
+    existing = await db.ratings.find_one({
+        "rater_id": user["id"],
+        "rated_user_id": rating.rated_user_id,
+        "room_id": rating.room_id
+    })
+    if existing:
+        raise HTTPException(status_code=400, detail="Already rated this debate")
+    
+    # Verify rated user exists
+    try:
+        rated_user = await db.users.find_one({"_id": ObjectId(rating.rated_user_id)})
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid user id")
+    if not rated_user:
+        raise HTTPException(status_code=404, detail="Rated user not found")
+    
+    # Insert rating
+    await db.ratings.insert_one({
+        "rater_id": user["id"],
+        "rated_user_id": rating.rated_user_id,
+        "room_id": rating.room_id,
+        "respectful": rating.respectful,
+        "good_arguments": rating.good_arguments,
+        "would_debate_again": rating.would_debate_again,
+        "created_at": datetime.now(timezone.utc).isoformat()
+    })
+    
+    # Update rated user's stats and recompute reputation
+    await recompute_user_stats(rating.rated_user_id)
+    
+    return {"message": "Rating submitted"}
+
+async def recompute_user_stats(user_id: str):
+    """Recompute reputation score and badges for a user"""
+    try:
+        oid = ObjectId(user_id)
+    except Exception:
+        return
+    
+    ratings = await db.ratings.find({"rated_user_id": user_id}).to_list(10000)
+    total_ratings = len(ratings)
+    
+    if total_ratings == 0:
+        return
+    
+    respectful_count = sum(1 for r in ratings if r.get("respectful"))
+    good_args_count = sum(1 for r in ratings if r.get("good_arguments"))
+    debate_again_count = sum(1 for r in ratings if r.get("would_debate_again"))
+    
+    # Reputation score (0-100): weighted average of 3 categories
+    respectful_pct = (respectful_count / total_ratings) * 100
+    good_args_pct = (good_args_count / total_ratings) * 100
+    debate_again_pct = (debate_again_count / total_ratings) * 100
+    reputation = round((respectful_pct + good_args_pct + debate_again_pct) / 3)
+    
+    # Compute badges
+    badges = []
+    user = await db.users.find_one({"_id": oid})
+    if not user:
+        return
+    
+    total_debates = user.get("total_debates", 0)
+    total_debate_time = user.get("total_debate_time", 0)
+    
+    if total_ratings >= 10:
+        if respectful_pct >= 90:
+            badges.append("calm_debater")
+        if good_args_pct >= 90:
+            badges.append("fact_based")
+        if debate_again_pct >= 90:
+            badges.append("popular")
+    
+    if total_debates >= 50:
+        badges.append("veteran")
+    
+    if total_debate_time >= 36000:  # 10 hours
+        badges.append("marathon")
+    
+    await db.users.update_one(
+        {"_id": oid},
+        {"$set": {
+            "reputation": reputation,
+            "badges": badges,
+            "total_ratings": total_ratings,
+            "respectful_count": respectful_count,
+            "good_arguments_count": good_args_count,
+            "would_debate_again_count": debate_again_count
+        }}
+    )
+
+@fastapi_app.get("/api/users/{user_id}/profile")
+async def get_user_profile(user_id: str):
+    """Get public profile of a user"""
+    try:
+        user = await db.users.find_one({"_id": ObjectId(user_id)})
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid user id")
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found")
+    
+    return {
+        "id": str(user["_id"]),
+        "username": user.get("username"),
+        "is_verified": user.get("is_verified", False),
+        "reputation": user.get("reputation", 0),
+        "badges": user.get("badges", []),
+        "total_debates": user.get("total_debates", 0),
+        "total_debate_time": user.get("total_debate_time", 0),
+        "total_ratings": user.get("total_ratings", 0)
+    }
+
+@fastapi_app.get("/api/badges")
+async def get_badge_definitions():
+    return BADGE_DEFINITIONS
+
+# Topic categories
+@fastapi_app.get("/api/topic-categories")
+async def get_topic_categories():
+    return TOPIC_CATEGORIES
+
+# Leaderboard
+@fastapi_app.get("/api/leaderboard")
+async def get_leaderboard():
+    """Get leaderboard of verified users"""
+    users = await db.users.find(
+        {"is_verified": True},
+        {"_id": 1, "username": 1, "total_debate_time": 1, "total_debates": 1, "reputation": 1, "badges": 1}
+    ).sort([("reputation", -1), ("total_debates", -1), ("total_debate_time", -1)]).limit(100).to_list(100)
+    
+    leaderboard = []
+    for i, user in enumerate(users):
+        leaderboard.append({
+            "rank": i + 1,
+            "id": str(user["_id"]),
+            "username": user["username"],
+            "total_debate_time": user.get("total_debate_time", 0),
+            "total_debates": user.get("total_debates", 0),
+            "reputation": user.get("reputation", 0),
+            "badges": user.get("badges", [])
+        })
+    
+    return leaderboard
+
+# Debate topics
+@fastapi_app.get("/api/debate-topics")
+async def get_debate_topics():
+    return DEBATE_TOPICS
+
+# Live debates (for spectating)
+@fastapi_app.get("/api/live-debates")
+async def get_live_debates():
+    """Get list of ongoing debates available for spectating"""
+    debates = []
+    seen_rooms = set()
+    
+    for sid, session in active_sessions.items():
+        room_id = session.get('room_id')
+        if room_id and room_id not in seen_rooms:
+            seen_rooms.add(room_id)
+            user_info = session.get('user_info', {})
+            debates.append({
+                "room_id": room_id,
+                "topic": session.get('topic'),
+                "spectator_count": len(spectators.get(room_id, [])),
+                "started_at": session.get('started_at'),
+                "user_stance": user_info.get('stance'),
+                "user_country": user_info.get('country'),
+                "user_is_verified": user_info.get('is_verified', False)
+            })
+    
+    return debates
+
+# Political data
 @fastapi_app.get("/api/political-data")
 async def get_political_data():
-    """Get all political data organized by continent"""
     return POLITICAL_DATA
 
 @fastapi_app.get("/api/queue-status")
 async def get_queue_status():
-    """Get current matchmaking queue sizes"""
     return {
         "left_queue": len(matchmaking_queues["left"]),
         "right_queue": len(matchmaking_queues["right"])
     }
 
+# Reports
 @fastapi_app.post("/api/report", response_model=Report)
 async def create_report(report_data: ReportCreate):
-    """Submit a report for a user"""
     report = Report(
-        reporter_session_id="anonymous",  # Anonymous reporting
+        reporter_session_id="anonymous",
         reported_session_id=report_data.reported_session_id,
         reason=report_data.reason,
-        details=report_data.details
+        details=report_data.details,
+        status="pending"
     )
     
     doc = report.model_dump()
@@ -349,28 +1094,115 @@ async def create_report(report_data: ReportCreate):
     await db.reports.insert_one(doc)
     return report
 
-@fastapi_app.get("/api/reports", response_model=List[Report])
-async def get_reports():
-    """Get all reports (admin endpoint)"""
-    reports = await db.reports.find({}, {"_id": 0}).to_list(1000)
+# Admin endpoints
+@fastapi_app.get("/api/admin/reports")
+async def get_all_reports(user: dict = Depends(get_admin_user)):
+    reports = await db.reports.find({}, {"_id": 0}).sort("timestamp", -1).to_list(1000)
     for r in reports:
         if isinstance(r['timestamp'], str):
             r['timestamp'] = datetime.fromisoformat(r['timestamp'])
     return reports
+
+@fastapi_app.patch("/api/admin/reports/{report_id}")
+async def update_report(report_id: str, update: ReportUpdate, user: dict = Depends(get_admin_user)):
+    result = await db.reports.update_one(
+        {"id": report_id},
+        {"$set": {"status": update.status, "reviewed_by": user["id"], "reviewed_at": datetime.now(timezone.utc).isoformat()}}
+    )
+    if result.modified_count == 0:
+        raise HTTPException(status_code=404, detail="Report not found")
+    return {"message": "Report updated"}
+
+@fastapi_app.get("/api/admin/stats")
+async def get_admin_stats(user: dict = Depends(get_admin_user)):
+    total_users = await db.users.count_documents({})
+    verified_users = await db.users.count_documents({"is_verified": True})
+    total_reports = await db.reports.count_documents({})
+    pending_reports = await db.reports.count_documents({"status": "pending"})
+    
+    return {
+        "total_users": total_users,
+        "verified_users": verified_users,
+        "total_reports": total_reports,
+        "pending_reports": pending_reports,
+        "active_debates": len(active_sessions) // 2,
+        "users_in_queue": len(matchmaking_queues["left"]) + len(matchmaking_queues["right"])
+    }
+
+@fastapi_app.get("/api/admin/users")
+async def get_all_users(user: dict = Depends(get_admin_user)):
+    users = await db.users.find({}, {"password_hash": 0}).sort("created_at", -1).to_list(1000)
+    for u in users:
+        u["id"] = str(u["_id"])
+        del u["_id"]
+    return users
 
 # CORS middleware
 from starlette.middleware.cors import CORSMiddleware
 fastapi_app.add_middleware(
     CORSMiddleware,
     allow_credentials=True,
-    allow_origins=os.environ.get('CORS_ORIGINS', '*').split(','),
+    allow_origins=["http://localhost:3000", os.environ.get('FRONTEND_URL', 'https://side-speak.preview.emergentagent.com')],
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
+async def seed_admin():
+    admin_email = os.environ.get("ADMIN_EMAIL", "admin@sidespeak.com")
+    admin_password = os.environ.get("ADMIN_PASSWORD", "admin123")
+    
+    existing = await db.users.find_one({"email": admin_email})
+    if existing is None:
+        await db.users.insert_one({
+            "email": admin_email,
+            "username": "Admin",
+            "password_hash": hash_password(admin_password),
+            "is_verified": True,
+            "role": "admin",
+            "total_debate_time": 0,
+            "total_debates": 0,
+            "created_at": datetime.now(timezone.utc)
+        })
+        logger.info(f"Admin user created: {admin_email}")
+    elif not verify_password(admin_password, existing["password_hash"]):
+        await db.users.update_one(
+            {"email": admin_email},
+            {"$set": {"password_hash": hash_password(admin_password)}}
+        )
+        logger.info("Admin password updated")
+
 @fastapi_app.on_event("startup")
 async def startup():
     logger.info("SideSpeak server starting")
+    await db.users.create_index("email", unique=True)
+    await db.users.create_index("username", unique=True)
+    await seed_admin()
+    
+    # Write test credentials
+    creds_path = Path("/app/memory/test_credentials.md")
+    creds_path.parent.mkdir(exist_ok=True)
+    creds_path.write_text(f"""# Test Credentials
+
+## Admin Account
+- Email: {os.environ.get("ADMIN_EMAIL", "admin@sidespeak.com")}
+- Password: {os.environ.get("ADMIN_PASSWORD", "admin123")}
+- Role: admin
+
+## Test User
+Create a new account via /api/auth/register
+
+## Auth Endpoints
+- POST /api/auth/register
+- POST /api/auth/login
+- POST /api/auth/logout
+- GET /api/auth/me
+
+## Admin Endpoints
+- GET /api/admin/reports
+- PATCH /api/admin/reports/{{report_id}}
+- GET /api/admin/stats
+- GET /api/admin/users
+""")
 
 @fastapi_app.on_event("shutdown")
 async def shutdown_db_client():

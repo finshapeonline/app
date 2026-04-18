@@ -1,9 +1,10 @@
-import { useState, useEffect, useRef, useCallback } from "react";
-import { useLocation, useNavigate } from "react-router-dom";
+import { useState, useEffect, useRef } from "react";
+import { useLocation, useNavigate, Link } from "react-router-dom";
 import { motion, AnimatePresence } from "framer-motion";
 import { 
   Mic, MicOff, Video, VideoOff, SkipForward, Flag, 
-  MessageSquare, X, Send, ArrowLeft, Loader2
+  MessageSquare, X, Send, ArrowLeft, Loader2, Eye,
+  CheckCircle, Lightbulb
 } from "lucide-react";
 import { io } from "socket.io-client";
 import { Button } from "../components/ui/button";
@@ -11,11 +12,12 @@ import { Input } from "../components/ui/input";
 import { ScrollArea } from "../components/ui/scroll-area";
 import { toast } from "sonner";
 import ReportDialog from "../components/ReportDialog";
+import RatingDialog from "../components/RatingDialog";
+import { useAuth } from "../context/AuthContext";
 
 const BACKEND_URL = process.env.REACT_APP_BACKEND_URL;
 const SOCKET_PATH = "/api/socket.io";
 
-// WebRTC Configuration
 const ICE_SERVERS = {
   iceServers: [
     { urls: "stun:stun.l.google.com:19302" },
@@ -26,49 +28,47 @@ const ICE_SERVERS = {
 export default function ChatRoom() {
   const location = useLocation();
   const navigate = useNavigate();
-  const { country, stance, continent } = location.state || {};
+  const { user, isAuthenticated, isVerified } = useAuth();
+  const { country, stance, continent, verifiedOnly, topics, intensity, skill } = location.state || {};
 
-  // Connection state
-  const [connectionStatus, setConnectionStatus] = useState("connecting"); // connecting, searching, connected, disconnected
+  const [connectionStatus, setConnectionStatus] = useState("connecting");
   const [partnerInfo, setPartnerInfo] = useState(null);
   const [roomId, setRoomId] = useState(null);
   const [mySid, setMySid] = useState(null);
+  const [topic, setTopic] = useState(null);
+  const [spectatorCount, setSpectatorCount] = useState(0);
 
-  // Media state
   const [isMuted, setIsMuted] = useState(false);
   const [isVideoOff, setIsVideoOff] = useState(false);
   const [localStream, setLocalStream] = useState(null);
   const [remoteStream, setRemoteStream] = useState(null);
 
-  // Chat state
   const [showChat, setShowChat] = useState(false);
   const [messages, setMessages] = useState([]);
   const [messageInput, setMessageInput] = useState("");
-
-  // Report dialog
   const [showReportDialog, setShowReportDialog] = useState(false);
 
-  // Refs
+  // Rating state
+  const [showRatingDialog, setShowRatingDialog] = useState(false);
+  const [ratingTarget, setRatingTarget] = useState(null); // { userId, username, roomId }
+
   const socketRef = useRef(null);
   const peerConnectionRef = useRef(null);
   const localVideoRef = useRef(null);
   const remoteVideoRef = useRef(null);
   const chatScrollRef = useRef(null);
 
-  // Redirect if no selection
   useEffect(() => {
     if (!country || !stance) {
       navigate("/");
     }
   }, [country, stance, navigate]);
 
-  // Initialize media and socket
   useEffect(() => {
     let mounted = true;
 
     const init = async () => {
       try {
-        // Get user media
         const stream = await navigator.mediaDevices.getUserMedia({
           video: true,
           audio: true
@@ -84,7 +84,6 @@ export default function ChatRoom() {
           localVideoRef.current.srcObject = stream;
         }
 
-        // Initialize socket
         socketRef.current = io(BACKEND_URL, { 
           path: SOCKET_PATH,
           transports: ['websocket', 'polling']
@@ -97,10 +96,23 @@ export default function ChatRoom() {
 
         socketRef.current.on("connection_established", (data) => {
           setMySid(data.sid);
+          
+          // Authenticate socket if logged in
+          if (isAuthenticated && user) {
+            socketRef.current.emit("authenticate_socket", { user_id: user.id });
+          }
+          
           // Join matchmaking
           socketRef.current.emit("join_matchmaking", {
             country: country.name,
-            stance: stance
+            stance: stance,
+            verified_only: verifiedOnly || false,
+            user_id: user?.id,
+            username: user?.username,
+            is_verified: isVerified,
+            topics: topics || [],
+            intensity: intensity || "casual",
+            skill: skill || "beginner"
           });
         });
 
@@ -113,14 +125,18 @@ export default function ChatRoom() {
           console.log("Match found:", data);
           setConnectionStatus("connected");
           setRoomId(data.room_id);
+          setTopic(data.topic);
           setPartnerInfo({
             stance: data.partner_stance,
-            country: data.partner_country
+            country: data.partner_country,
+            username: data.partner_username,
+            user_id: data.partner_user_id,
+            is_verified: data.partner_is_verified,
+            intensity: data.partner_intensity,
+            skill: data.partner_skill
           });
           
           toast.success(`Matched with someone from ${data.partner_country}!`);
-
-          // Initialize WebRTC
           await initWebRTC(data.is_initiator, stream);
         });
 
@@ -136,7 +152,10 @@ export default function ChatRoom() {
           setMessages(prev => [...prev, data]);
         });
 
-        // WebRTC signaling
+        socketRef.current.on("spectator_count", (data) => {
+          setSpectatorCount(data.count);
+        });
+
         socketRef.current.on("webrtc_offer", async (data) => {
           if (peerConnectionRef.current) {
             await peerConnectionRef.current.setRemoteDescription(
@@ -193,10 +212,9 @@ export default function ChatRoom() {
       mounted = false;
       cleanup();
     };
-  }, [country, stance]);
+  }, [country, stance, verifiedOnly, topics, intensity, skill, user, isAuthenticated, isVerified]);
 
   const initWebRTC = async (isInitiator, stream) => {
-    // Close existing connection
     if (peerConnectionRef.current) {
       peerConnectionRef.current.close();
     }
@@ -204,12 +222,10 @@ export default function ChatRoom() {
     const pc = new RTCPeerConnection(ICE_SERVERS);
     peerConnectionRef.current = pc;
 
-    // Add local tracks
     stream.getTracks().forEach(track => {
       pc.addTrack(track, stream);
     });
 
-    // Handle remote stream
     pc.ontrack = (event) => {
       console.log("Remote track received");
       setRemoteStream(event.streams[0]);
@@ -218,7 +234,6 @@ export default function ChatRoom() {
       }
     };
 
-    // Handle ICE candidates
     pc.onicecandidate = (event) => {
       if (event.candidate && socketRef.current?.connected) {
         socketRef.current.emit("webrtc_ice_candidate", {
@@ -232,7 +247,6 @@ export default function ChatRoom() {
       console.log("ICE connection state:", pc.iceConnectionState);
     };
 
-    // Create offer if initiator
     if (isInitiator) {
       const offer = await pc.createOffer();
       await pc.setLocalDescription(offer);
@@ -245,9 +259,22 @@ export default function ChatRoom() {
 
   const handlePartnerLeft = (reason) => {
     toast.info(reason);
+    
+    // Trigger rating dialog if both users are logged in
+    if (isAuthenticated && partnerInfo?.user_id && roomId) {
+      setRatingTarget({
+        userId: partnerInfo.user_id,
+        username: partnerInfo.username,
+        roomId: roomId
+      });
+      setShowRatingDialog(true);
+    }
+    
     setPartnerInfo(null);
     setRemoteStream(null);
     setMessages([]);
+    setTopic(null);
+    setSpectatorCount(0);
     setConnectionStatus("searching");
     
     if (peerConnectionRef.current) {
@@ -255,11 +282,17 @@ export default function ChatRoom() {
       peerConnectionRef.current = null;
     }
 
-    // Rejoin matchmaking
     if (socketRef.current?.connected) {
       socketRef.current.emit("join_matchmaking", {
         country: country.name,
-        stance: stance
+        stance: stance,
+        verified_only: verifiedOnly || false,
+        user_id: user?.id,
+        username: user?.username,
+        is_verified: isVerified,
+        topics: topics || [],
+        intensity: intensity || "casual",
+        skill: skill || "beginner"
       });
     }
   };
@@ -278,10 +311,22 @@ export default function ChatRoom() {
 
   const handleSkip = () => {
     if (socketRef.current?.connected) {
+      // Trigger rating dialog if both users are logged in
+      if (isAuthenticated && partnerInfo?.user_id && roomId) {
+        setRatingTarget({
+          userId: partnerInfo.user_id,
+          username: partnerInfo.username,
+          roomId: roomId
+        });
+        setShowRatingDialog(true);
+      }
+      
       socketRef.current.emit("skip_partner", { room_id: roomId });
       setMessages([]);
       setRemoteStream(null);
       setPartnerInfo(null);
+      setTopic(null);
+      setSpectatorCount(0);
       setConnectionStatus("searching");
       
       if (peerConnectionRef.current) {
@@ -325,7 +370,6 @@ export default function ChatRoom() {
     navigate("/");
   };
 
-  // Auto-scroll chat
   useEffect(() => {
     if (chatScrollRef.current) {
       chatScrollRef.current.scrollTop = chatScrollRef.current.scrollHeight;
@@ -349,57 +393,93 @@ export default function ChatRoom() {
             Leave
           </button>
 
-          <div className={`status-badge ${connectionStatus}`}>
-            {connectionStatus === "connecting" && (
-              <>
-                <Loader2 className="w-4 h-4 animate-spin" />
-                Connecting...
-              </>
+          <div className="flex items-center gap-3">
+            {/* Spectator Count */}
+            {spectatorCount > 0 && (
+              <div className="glass px-3 py-1.5 rounded-full flex items-center gap-2">
+                <Eye className="w-4 h-4 text-purple-400" strokeWidth={1.5} />
+                <span className="text-white font-medium">{spectatorCount}</span>
+              </div>
             )}
-            {connectionStatus === "searching" && (
-              <>
-                <div className="searching-indicator">
-                  <span style={{ background: stanceColor }} />
-                  <span style={{ background: stanceColor }} />
-                  <span style={{ background: stanceColor }} />
-                </div>
-                Searching...
-              </>
-            )}
-            {connectionStatus === "connected" && (
-              <>
-                <span className="w-2 h-2 rounded-full bg-[#32D74B]" />
-                Connected
-              </>
-            )}
-            {connectionStatus === "disconnected" && (
-              <>
-                <span className="w-2 h-2 rounded-full bg-[#FF453A]" />
-                Disconnected
-              </>
-            )}
+
+            <div className={`status-badge ${connectionStatus}`}>
+              {connectionStatus === "connecting" && (
+                <>
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                  Connecting...
+                </>
+              )}
+              {connectionStatus === "searching" && (
+                <>
+                  <div className="searching-indicator">
+                    <span style={{ background: stanceColor }} />
+                    <span style={{ background: stanceColor }} />
+                    <span style={{ background: stanceColor }} />
+                  </div>
+                  Searching...
+                </>
+              )}
+              {connectionStatus === "connected" && (
+                <>
+                  <span className="w-2 h-2 rounded-full bg-[#32D74B]" />
+                  Connected
+                </>
+              )}
+              {connectionStatus === "disconnected" && (
+                <>
+                  <span className="w-2 h-2 rounded-full bg-[#FF453A]" />
+                  Disconnected
+                </>
+              )}
+            </div>
           </div>
 
           {partnerInfo && (
-            <div className="glass px-4 py-2 rounded-full text-sm">
-              <span className="text-zinc-400">Debating with:</span>
+            <div className="glass px-4 py-2 rounded-full text-sm flex items-center gap-2">
+              <span className="text-zinc-400">Debating:</span>
+              {partnerInfo.username && (
+                <span className="text-white font-medium flex items-center gap-1">
+                  {partnerInfo.username}
+                  {partnerInfo.is_verified && (
+                    <CheckCircle className="w-4 h-4 text-[#0A84FF]" strokeWidth={2} />
+                  )}
+                </span>
+              )}
               <span 
-                className="ml-2 font-medium"
+                className="font-medium"
                 style={{ color: partnerStanceColor }}
               >
-                {partnerInfo.stance === "left" ? "Left" : "Right"} from {partnerInfo.country}
+                {partnerInfo.stance === "left" ? "Left" : "Right"}
               </span>
+              <span className="text-zinc-500">from {partnerInfo.country}</span>
             </div>
           )}
         </div>
       </div>
 
+      {/* Topic Banner */}
+      {topic && connectionStatus === "connected" && (
+        <motion.div
+          initial={{ opacity: 0, y: -20 }}
+          animate={{ opacity: 1, y: 0 }}
+          className="fixed top-20 left-1/2 -translate-x-1/2 z-40 glass px-6 py-3 rounded-2xl max-w-2xl text-center"
+        >
+          <div className="flex items-center gap-3">
+            <Lightbulb className="w-5 h-5 text-yellow-400 flex-shrink-0" strokeWidth={1.5} />
+            <div>
+              <span className="text-xs text-zinc-500 uppercase tracking-wide">{topic.category}</span>
+              <p className="text-white text-sm">{topic.topic}</p>
+            </div>
+          </div>
+        </motion.div>
+      )}
+
       {/* Video Grid */}
-      <div className="pt-20 pb-32 px-4 md:px-8 min-h-screen flex items-center">
+      <div className="pt-32 pb-32 px-4 md:px-8 min-h-screen flex items-center">
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4 md:gap-6 w-full max-w-6xl mx-auto">
           {/* Local Video */}
           <motion.div 
-            className="video-feed"
+            className="video-feed relative"
             style={{ 
               borderColor: stance === "left" 
                 ? "rgba(10, 132, 255, 0.3)" 
@@ -409,6 +489,14 @@ export default function ChatRoom() {
             animate={{ opacity: 1, scale: 1 }}
             transition={{ duration: 0.5 }}
           >
+            {/* Spectator indicator on local video */}
+            {spectatorCount > 0 && (
+              <div className="absolute top-4 right-4 z-30 glass px-3 py-1.5 rounded-full flex items-center gap-2">
+                <Eye className="w-4 h-4 text-purple-400" strokeWidth={1.5} />
+                <span className="text-white text-sm font-medium">{spectatorCount}</span>
+              </div>
+            )}
+            
             <video
               ref={localVideoRef}
               autoPlay
@@ -427,13 +515,13 @@ export default function ChatRoom() {
                     color: stanceColor
                   }}
                 >
-                  You
+                  {user?.username?.charAt(0).toUpperCase() || "You"}
                 </div>
               </div>
             )}
-            <div className="absolute bottom-4 left-4 z-20">
+            <div className="absolute bottom-4 left-4 z-20 flex items-center gap-2">
               <span 
-                className="px-3 py-1.5 rounded-full text-sm font-medium"
+                className="px-3 py-1.5 rounded-full text-sm font-medium flex items-center gap-1"
                 style={{ 
                   background: stance === "left" 
                     ? "rgba(10, 132, 255, 0.2)" 
@@ -442,7 +530,10 @@ export default function ChatRoom() {
                   border: `1px solid ${stanceColor}40`
                 }}
               >
-                You ({stance === "left" ? "Left" : "Right"})
+                {user?.username || "You"} ({stance === "left" ? "Left" : "Right"})
+                {isVerified && (
+                  <CheckCircle className="w-4 h-4 text-[#0A84FF]" strokeWidth={2} />
+                )}
               </span>
             </div>
           </motion.div>
@@ -484,9 +575,9 @@ export default function ChatRoom() {
               </div>
             )}
             {partnerInfo && (
-              <div className="absolute bottom-4 left-4 z-20">
+              <div className="absolute bottom-4 left-4 z-20 flex items-center gap-2">
                 <span 
-                  className="px-3 py-1.5 rounded-full text-sm font-medium"
+                  className="px-3 py-1.5 rounded-full text-sm font-medium flex items-center gap-1"
                   style={{ 
                     background: partnerInfo.stance === "left" 
                       ? "rgba(10, 132, 255, 0.2)" 
@@ -495,7 +586,10 @@ export default function ChatRoom() {
                     border: `1px solid ${partnerStanceColor}40`
                   }}
                 >
-                  {partnerInfo.stance === "left" ? "Left" : "Right"} - {partnerInfo.country}
+                  {partnerInfo.username || (partnerInfo.stance === "left" ? "Left" : "Right")} - {partnerInfo.country}
+                  {partnerInfo.is_verified && (
+                    <CheckCircle className="w-4 h-4 text-[#0A84FF]" strokeWidth={2} />
+                  )}
                 </span>
               </div>
             )}
@@ -636,11 +730,18 @@ export default function ChatRoom() {
         </button>
       </div>
 
-      {/* Report Dialog */}
       <ReportDialog
         open={showReportDialog}
         onOpenChange={setShowReportDialog}
         roomId={roomId}
+      />
+
+      <RatingDialog
+        open={showRatingDialog}
+        onClose={() => setShowRatingDialog(false)}
+        ratedUserId={ratingTarget?.userId}
+        ratedUsername={ratingTarget?.username}
+        roomId={ratingTarget?.roomId}
       />
     </div>
   );

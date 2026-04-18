@@ -1,61 +1,61 @@
 # SideSpeak - Political Debate Chat Platform PRD
 
 ## Original Problem Statement
-Anonymous random video chat platform matching users by opposing political views. WebRTC for peer-to-peer video/audio, text chat, skip button. Design: Apple-like modern minimal with blue (left) / red (right) accents.
+Anonymous random video chat platform matching opposing political views. WebRTC for p2p video/audio, text chat, skip. Apple-like design (blue=left, red=right).
 
 ## Architecture
 - **Frontend**: React 19 + Tailwind + Framer Motion
 - **Backend**: FastAPI + Socket.IO + JWT (bcrypt, httpOnly cookies)
 - **Database**: MongoDB
-- **Real-time**: WebRTC peer-to-peer + Socket.IO signaling
-- **Payments**: Stripe Checkout (emergentintegrations)
-- **Email**: Resend
+- **Real-time**: WebRTC p2p + Socket.IO signaling
+- **AI**: Claude Sonnet 4.5 via Emergent Universal LLM Key (debate summaries)
+- **Payments**: Stripe Checkout ($5 verification)
+- **Email**: Resend (verification emails)
 
-## Features Implemented
+## Feature Summary
 
-### Core (v1)
-- Continent → Country → Stance → Chat flow
-- WebRTC video/audio, text chat, skip, report, mute, camera toggle
-- Matchmaking that pairs opposite stances
-- Modern Apple-style UI with red/blue theme
+### Core Chat (v1)
+- Continent → Country → Stance → Chat flow, WebRTC video/audio, mute/camera/skip/report
 
-### Accounts + Payments (v2)
-- Email/password JWT auth with httpOnly cookies
-- $5 Stripe Checkout for "Verified" badge (idempotent with webhook + polling)
-- Leaderboard (verified users only)
-- Spectate mode with spectator count indicator (eyeball on webcam)
-- Admin dashboard (stats, reports, users)
+### Accounts & Payments (v2)
+- Email/password JWT auth, $5 Stripe verification, leaderboard, spectate mode, admin dashboard
 
 ### Matchmaking Quality (v3)
-- Topic categories (8): Economy, Immigration, Healthcare, Climate, Technology, Social, Defense, Rights
-- Intensity: Casual / Serious debate
-- Skill level: Beginner / Experienced
-- Scored matching (intensity + skill + topic overlap)
-- Debate topic prompts injected into chat banner
-- Post-chat rating (Respectful / Good Arguments / Would Debate Again)
-- Reputation score (0-100) + 6 auto-awarded badges
+- Topics (8 categories), intensity (casual/serious), skill (beginner/experienced), debate prompts, post-chat ratings, reputation (0-100), 6 auto-awarded badges
 
-### Trust & Safety (v4 — latest)
-- **Email verification via Resend** (soft flow: can debate immediately, can't rate without verified email)
-- Verification token with 24h expiry, single-use
-- Resend verification endpoint
-- Email banner prompt on unverified accounts
-- **Public profile page** (`/profile/:userId`) with reputation ring, badges grid, stats cards, rating breakdown bars
-- Leaderboard rows + partner name in chat link to profile pages
+### Trust & Safety (v4)
+- Email verification via Resend (soft flow - can't rate without verified email)
+- Public profile pages (`/profile/:userId`)
 
-## Configuration
-- Stripe: `sk_test_emergent` (test key, mock success via Stripe test cards)
-- Resend: `re_bC9Rar9Q_3ZN27RBF9jyVWXvqK9AthDCK` (test mode → emails only go to registered Resend account email)
-- Sender: `onboarding@resend.dev`
-- Admin: admin@sidespeak.com / admin123
+### Gamification & Rules (v5)
+- 30-min unlock gating for Serious + Experienced modes with celebration animation
+- Level system (1 per 10 min, max 100) with progress bar
+- Daily streak tracking (consecutive days)
+- Match history page (`/history`)
+- Community rules page (`/rules`) with 12 rules
+
+### AI + Moderation (v6 — latest)
+- **AI debate summaries** after every chat (Claude Sonnet 4.5): main_topics, disagreements, tone (calm/heated/respectful/mixed), one-line summary
+- **Chat log capture** on every report for admin review
+- **Admin ban/warn system** with report-linked actions
+- **Banned user login block** (with auto-unban for expired temp bans)
+- **New sole admin**: `finshaw09@yahoo.com` / `admin123` (old admin@sidespeak.com auto-demoted to user)
+- **Fixed leaderboard UI**: now fully responsive, no scrambled text
+- **Rebuilt admin dashboard** with report review modal showing full chat transcripts + Warn/Ban/Dismiss buttons + user search
 
 ## Test Coverage
-- Backend: 51/51 tests passed (100%)
-- Frontend: all core flows verified via screenshots and manual testing
+- Backend: **110/110 tests passed (100%)** as of iteration 5
+- All frontend flows verified via screenshots
+
+## Configuration
+- Stripe: `sk_test_emergent` (test mode)
+- Resend: `re_bC9Rar9Q_3ZN27RBF9jyVWXvqK9AthDCK` (test mode - only delivers to your registered Resend email)
+- Emergent LLM Key: configured
+- Admin: `finshaw09@yahoo.com` / `admin123`
 
 ## Next Action Items
-- Add TURN server for production (NAT traversal)
-- Verify a domain on resend.com for production (so emails reach all users, not just Resend account holder)
-- Add rate limiting on registration/login/rating endpoints
-- Add notification when a new badge is unlocked
-- Optional: show badges inline next to username in chat (currently only verified checkmark)
+- **Verify a domain at resend.com/domains** so verification emails reach all users (you need to do this — I can't access your Resend dashboard)
+- TURN server for WebRTC NAT traversal (production)
+- Rate limiting on register/login/report endpoints
+- Push notifications for new reports (admin)
+- Change admin password from `admin123` to something stronger

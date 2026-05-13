@@ -651,6 +651,7 @@ async def join_matchmaking(sid, data):
     UNLOCK_THRESHOLD_SECONDS = 1800  # 30 minutes
     user_total_time = 0
     is_eligible_for_advanced = False
+    is_shadow_banned = False
     
     if user_id:
         try:
@@ -658,6 +659,7 @@ async def join_matchmaking(sid, data):
             if user_doc:
                 user_total_time = user_doc.get("total_debate_time", 0)
                 is_eligible_for_advanced = user_total_time >= UNLOCK_THRESHOLD_SECONDS
+                is_shadow_banned = user_doc.get("shadow_banned", False)
         except Exception:
             pass
     
@@ -683,10 +685,17 @@ async def join_matchmaking(sid, data):
         'topics': topics,
         'intensity': intensity,
         'skill': skill,
+        'shadow_banned': is_shadow_banned,
         'joined_at': datetime.now(timezone.utc).isoformat()
     }
     
     opposite_stance = 'right' if stance == 'left' else 'left'
+    
+    # Shadowban: user thinks they're queued but is never matched. Send fake waiting state.
+    if is_shadow_banned:
+        await sio.emit('waiting_for_match', {'position': 1}, room=sid)
+        logger.info(f"Shadowbanned user {sid} ({username}) joined queue - silently dropped")
+        return
     
     # Find a match - prefer exact match on intensity/skill/topics
     match_found = False
@@ -1623,6 +1632,104 @@ async def unban_user(user_id: str, admin: dict = Depends(get_admin_user)):
     if result.matched_count == 0:
         raise HTTPException(status_code=404, detail="User not found")
     return {"message": "User unbanned"}
+
+@fastapi_app.post("/api/admin/users/shadowban/{user_id}")
+async def shadowban_user(user_id: str, admin: dict = Depends(get_admin_user)):
+    """Shadowban: user stays in queue but is never matched. They don't know."""
+    try:
+        oid = ObjectId(user_id)
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid user id")
+    
+    result = await db.users.update_one(
+        {"_id": oid},
+        {"$set": {"shadow_banned": True, "shadow_banned_at": datetime.now(timezone.utc).isoformat(), "shadow_banned_by": admin["id"]}}
+    )
+    if result.matched_count == 0:
+        raise HTTPException(status_code=404, detail="User not found")
+    return {"message": "User shadowbanned"}
+
+@fastapi_app.post("/api/admin/users/unshadowban/{user_id}")
+async def unshadowban_user(user_id: str, admin: dict = Depends(get_admin_user)):
+    """Remove shadowban from a user"""
+    try:
+        oid = ObjectId(user_id)
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid user id")
+    
+    result = await db.users.update_one(
+        {"_id": oid},
+        {"$set": {"shadow_banned": False}, "$unset": {"shadow_banned_at": "", "shadow_banned_by": ""}}
+    )
+    if result.matched_count == 0:
+        raise HTTPException(status_code=404, detail="User not found")
+    return {"message": "Shadowban removed"}
+
+@fastapi_app.post("/api/admin/users/reset-reputation/{user_id}")
+async def reset_reputation(user_id: str, admin: dict = Depends(get_admin_user)):
+    """Reset a user's reputation score and rating history to zero."""
+    try:
+        oid = ObjectId(user_id)
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid user id")
+    
+    # Wipe rating-derived counters + delete their received ratings
+    result = await db.users.update_one(
+        {"_id": oid},
+        {"$set": {
+            "reputation": 0,
+            "total_ratings": 0,
+            "respectful_count": 0,
+            "good_arguments_count": 0,
+            "would_debate_again_count": 0,
+            "badges": [],
+            "reputation_reset_at": datetime.now(timezone.utc).isoformat(),
+            "reputation_reset_by": admin["id"]
+        }}
+    )
+    if result.matched_count == 0:
+        raise HTTPException(status_code=404, detail="User not found")
+    
+    await db.ratings.delete_many({"rated_user_id": user_id})
+    return {"message": "Reputation reset"}
+
+@fastapi_app.get("/api/admin/users/{user_id}/history")
+async def get_user_admin_history(user_id: str, admin: dict = Depends(get_admin_user)):
+    """Full user history for moderator review: matches, reports filed against them, reports they filed, warnings."""
+    try:
+        oid = ObjectId(user_id)
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid user id")
+    
+    user_doc = await db.users.find_one({"_id": oid}, {"password_hash": 0})
+    if not user_doc:
+        raise HTTPException(status_code=404, detail="User not found")
+    user_doc["id"] = str(user_doc["_id"])
+    del user_doc["_id"]
+    
+    # Match history (up to 100)
+    matches = await db.match_history.find(
+        {"user_id": user_id}, {"_id": 0}
+    ).sort("ended_at", -1).limit(100).to_list(100)
+    
+    # Reports AGAINST this user
+    reports_against = await db.reports.find(
+        {"reported_user_id": user_id}, {"_id": 0}
+    ).sort("timestamp", -1).limit(100).to_list(100)
+    
+    # Reports FILED BY this user
+    reports_filed = await db.reports.find(
+        {"reporter_user_id": user_id}, {"_id": 0}
+    ).sort("timestamp", -1).limit(100).to_list(100)
+    
+    return {
+        "user": user_doc,
+        "matches": matches,
+        "reports_against": reports_against,
+        "reports_filed": reports_filed,
+        "warnings": user_doc.get("warnings", []),
+        "ban_info": user_doc.get("ban_info"),
+    }
 
 # Global Announcements (admin only)
 class AnnouncementCreate(BaseModel):
